@@ -72,6 +72,7 @@ struct JobRecord {
     std::vector<cli::ShotEntry> shots;
     const engine::Family* family = nullptr;
     bool has_render_spec = false;
+    std::optional<engine::DecodeBuild> decode_build;
     TempFiles temp_files;
     std::vector<ArtifactPin> ref_pins;
 };
@@ -171,6 +172,7 @@ struct JobStoreCore {
         snap.shots = rec.shots;
         snap.family = rec.family;
         snap.has_render_spec = rec.has_render_spec;
+        snap.decode_build = rec.decode_build;
         return snap;
     }
 
@@ -439,6 +441,7 @@ std::optional<JobSnapshot> JobStore::enqueue(JobSpec spec) {
                 rec.shots = std::move(spec.shots);
                 rec.family = spec.family;
                 rec.has_render_spec = spec.has_render_spec;
+                rec.decode_build = std::move(spec.decode_build);
                 rec.temp_files = std::move(spec.temp_files);
                 rec.ref_pins = std::move(spec.ref_pins);
 

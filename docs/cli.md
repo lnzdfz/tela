@@ -542,11 +542,12 @@ tela render \
 | `POST /v1/images/edits` | async | Multipart or JSON (`image`/`image[]`/`ref` upload or data URI) reference-conditioned edit or masked inpaint (`n` `1..10`, `output_compression` `0..100`, structured refs, `stream` with `partial_images` `0..64`, `mask`/`inpaint_mask` + `mask_invert`/`mask_grow`/`mask_feather` `0..256`) |
 | `GET /v1/videos` | fast | Paginated list of video jobs (`limit` `1..100`, `after`, `order` `asc`/`desc`) |
 | `POST /v1/videos` | async (`202`) | Enqueue video job (JSON or multipart); accepts `input_reference`, structured `refs[]`, multi-shot `"shots": [...]`, `"preview": true\|false\|"auto"\|"on"\|"off"\|"linear"\|"vae"` (with optional `:fps=<N>`), and `mask`/`inpaint_mask` + modifiers |
+| `POST /v1/videos/decode` | async (`202`) | Stitch and decode `tela_av_latent_v1` / MAGI-2 `.safetensors` latent segments (multipart upload, `data:` URI, or local paths with `--allow-local-paths`) into `mp4`/`mov`/`mkv`/`avi`, `png`/`jpg`/`jpeg`/`webp`, or CPU-only `safetensors` (`overlap`, `overlaps`, `fps` for MAGI-2, `crf`, `pix_fmt`, `video_codec`, `video_preset`; `webm` is rejected with `400` because `VideoWriter` currently only encodes H.264). Multipart accepts up to 64 total parts; JSON accepts up to `64` (H3) or `256` (MAGI-2) segments |
 | `POST /v1/videos/{id}/remix` | async (`202`) | Remix a completed video job (`prompt` plus optional overrides); pins the source MP4 before enqueue and sets `remixed_from_video_id` |
 | `GET /v1/videos/{id}` | fast | Poll job `status`, `progress` (`0..100`), `preview_available`, `prompt`, `elapsed_s`, and `error` (`openai-poll-after-ms: 1000` while active) |
 | `GET /v1/videos/{id}/preview` | fast | Latest live preview PNG while `in_progress` (`404` before first frame or after finish; `Cache-Control: no-store`) |
 | `GET /v1/videos/{id}/events` | async SSE | Zero-thread event-driven Server-Sent Events progress stream (`event: progress`, `completed`, `failed`) |
-| `GET /v1/videos/{id}/content` | async stream | Non-blocking `64 KiB` stream of completed `video/mp4` with `Content-Length` (`400 video_failed` if failed, `409` + `x-should-retry: false` while running) |
+| `GET /v1/videos/{id}/content` | async stream | Non-blocking `64 KiB` stream of completed artifact (`video/*`, `image/*`, or `application/x-safetensors`) with exact `Content-Length` and filename extension (`?variant=video` only for video outputs; `400 video_failed` if failed, `409` + `x-should-retry: false` while running) |
 | `DELETE /v1/videos/{id}` | async | Cancel or remove a video job and unlink its artifact safely once any active `/content` stream finishes (`200` / `404` / `409`) |
 | `POST /render` *(deprecated)* | async | Legacy shim disabled by default (`404`); pass `--allow-legacy-render` to re-enable (`Deprecation: true`) |
 
@@ -575,6 +576,12 @@ JOB_ID=$(curl -s -X POST http://127.0.0.1:8765/v1/videos \
   -d '{"prompt":"Combine <Picture 1>, <Video 1>, and <Video 2>","refs":["/abs/sheet.png:0.92mp","/abs/v1.mp4","/abs/v2.mp4:0.23mp"],"frames":73,"seed":1489}' | jq -r .id)
 curl -s "http://127.0.0.1:8765/v1/videos/$JOB_ID/content" -o out.mp4
 curl -s -X DELETE "http://127.0.0.1:8765/v1/videos/$JOB_ID"
+
+# Stitch and decode latent segments (multipart upload works without --allow-local-paths)
+DEC_ID=$(curl -s -X POST http://127.0.0.1:8765/v1/videos/decode \
+  -F "segments=@seg1.safetensors" -F "segments=@seg2.safetensors" \
+  -F "overlap=auto" -F "output_format=mp4" | jq -r .id)
+curl -s "http://127.0.0.1:8765/v1/videos/$DEC_ID/content" -o stitched.mp4
 ```
 
 A thin zero-dependency ComfyUI custom node pack talking to `/v1/*` lives in [`comfyui/`](../comfyui/README.md).

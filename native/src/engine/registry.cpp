@@ -11,6 +11,7 @@
 #include "models/seedvr2/pipeline.h"
 
 #include <format>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -26,7 +27,18 @@ DecodeSummary decode_latents(const DecodeBuild& req) {
   std::string family_name;
   for (std::size_t i = 0; i < req.inputs.size(); ++i) {
     check_file(req.inputs[i].path, "decode");
-    const Safetensors st(req.inputs[i].path);
+    std::optional<Safetensors> st_opt;
+    try {
+      st_opt.emplace(req.inputs[i].path);
+    } catch (const parse::ValidationError&) {
+      throw;
+    } catch (const std::exception& e) {
+      throw ValidationError(
+          std::format("decode: invalid safetensors file for segment {}: {}", i,
+                      parse::strip_path_prefix(e.what(), req.inputs[i].path)),
+          "inputs");
+    }
+    const Safetensors& st = *st_opt;
     std::string cur;
     if (const auto it = st.metadata().find("family"); it != st.metadata().end()) {
       cur = parse::ascii_lower(parse::trim(it->second));

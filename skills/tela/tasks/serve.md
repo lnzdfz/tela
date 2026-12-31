@@ -19,11 +19,12 @@
 | `POST /v1/images/edits` | sync | Reference-conditioned edit or masked inpaint (multipart or JSON) |
 | `GET /v1/videos` | sync | Paginated list of video jobs (`limit` `1..100`, `after`, `order` `asc`/`desc`) |
 | `POST /v1/videos` | async (`202`) | Enqueue video job (JSON or multipart); returns `{"id":"vid_...","status":"queued",...}` |
+| `POST /v1/videos/decode` | async (`202`) | Stitch & decode H3/MAGI-2 `.safetensors` latent segments (multipart up to 64 total parts, or JSON up to 64 H3 / 256 MAGI-2 segments) to `mp4`/`mov`/`mkv`/`avi`, `png`/`jpg`/`jpeg`/`webp`, or CPU-only `safetensors` (`webm` rejected with `400`: H.264-only encoder) |
 | `POST /v1/videos/{id}/remix` | async (`202`) | Remix a completed video job (`prompt` plus optional overrides); attaches source MP4 and sets `remixed_from_video_id` |
 | `GET /v1/videos/{id}` | sync | Poll async video job (`queued` \| `in_progress` \| `completed` \| `failed`, `progress` `0..100`, `preview_available`) |
 | `GET /v1/videos/{id}/preview` | sync | Fetch latest live preview `image/png` while `in_progress` (`404` before first frame or after finish) |
 | `GET /v1/videos/{id}/events` | SSE | Live Server-Sent Events progress stream (`event: progress`, `completed`, `failed`) |
-| `GET /v1/videos/{id}/content` | sync | Download completed `video/mp4` |
+| `GET /v1/videos/{id}/content` | sync | Download completed artifact (`video/*`, `image/*`, or `application/x-safetensors`; `?variant=video` only on video outputs) |
 | `DELETE /v1/videos/{id}` | sync | Delete job entry and temporary `.mp4` |
 | `POST /render` *(deprecated)* | sync | Legacy shim disabled by default (`404`); requires `--allow-legacy-render` to enable |
 
@@ -119,7 +120,15 @@ VID=$(curl -fsS -X POST http://127.0.0.1:8765/v1/videos \
 curl -fsS "http://127.0.0.1:8765/v1/videos/$VID"
 curl -fsS "http://127.0.0.1:8765/v1/videos/$VID/content" -o /abs/out.mp4
 curl -fsS -X DELETE "http://127.0.0.1:8765/v1/videos/$VID"
+
+# Stitch/decode latent segments into MP4 (or output_format=safetensors for CPU-only stitch)
+DEC=$(curl -fsS -X POST http://127.0.0.1:8765/v1/videos/decode \
+  -F "segments=@/abs/seg1.safetensors" -F "segments=@/abs/seg2.safetensors" \
+  -F "output_format=mp4" | jq -r .id)
+curl -fsS "http://127.0.0.1:8765/v1/videos/$DEC/content" -o /abs/stitched.mp4
 ```
+
+On `POST /v1/videos/decode`, hardware/path/quant/VAE options are configured on `tela serve` startup only; per-request `"options"` only accepts `"fps=<12.5|25>"` for MAGI-2. Completed non-video artifacts (`.safetensors`, `.png`, etc.) cannot be remixed via `/remix`.
 
 ### 5. Reclaim VRAM (`/free`) & ComfyUI thin nodes (`comfyui/`)
 

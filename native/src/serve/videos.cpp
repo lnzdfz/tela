@@ -3,13 +3,19 @@
 #include "core/fetch.h"
 #include "core/log.h"
 #include "core/parse.h"
+#include "core/safetensors.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
+#include <format>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -60,6 +66,329 @@ struct ParsedVideoBody {
     bool standalone_up = false;
 };
 
+constexpr std::size_t k_max_decode_segments = 256;
+
+std::string artifact_ext_lower(const fs::path& path) {
+    return parse::ascii_lower(parse::utf8_from_path(path.extension()));
+}
+
+bool is_video_artifact_ext(std::string_view ext) noexcept {
+    return ext == ".mp4" || ext == ".mov" || ext == ".mkv" || ext == ".avi";
+}
+
+std::string content_type_for_artifact_ext(std::string_view ext) noexcept {
+    if (ext == ".mov") return "video/quicktime";
+    if (ext == ".mkv") return "video/x-matroska";
+    if (ext == ".avi") return "video/x-msvideo";
+    if (ext == ".png") return "image/png";
+    if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+    if (ext == ".webp") return "image/webp";
+    if (ext == ".safetensors") return "application/x-safetensors";
+    return "video/mp4";
+}
+
+std::string normalize_decode_output_format(std::string_view raw) {
+    const std::string low = parse::ascii_lower(parse::trim(raw));
+    if (low == "webm") {
+        throw cli::BadRequest(
+            "output_format 'webm' is not supported because the video encoder currently only emits "
+            "H.264 (use mp4, mov, mkv, or avi)",
+            "output_format");
+    }
+    if (low == "mp4" || low == "mov" || low == "mkv" || low == "avi" ||
+        low == "png" || low == "jpg" || low == "jpeg" || low == "webp" || low == "safetensors") {
+        return "." + low;
+    }
+    throw cli::BadRequest(
+        "unsupported output_format '" + std::string(parse::trim(raw)) +
+            "' (expected mp4, mov, mkv, avi, png, jpg, jpeg, webp, or safetensors)",
+        "output_format");
+}
+
+int parse_decode_overlap_string(std::string_view raw, std::string_view param) {
+    const std::string low = parse::ascii_lower(parse::trim(raw));
+    if (low == "auto") return -1;
+    int frames = 0;
+    if (!cli::read_integer(low, frames) || frames <= 0) {
+        throw cli::BadRequest(
+            "'" + std::string(param) +
+                "' must be 'auto' or a positive integer (5 + 17k), got '" +
+                std::string(parse::trim(raw)) + "'",
+            std::string(param));
+    }
+    return frames;
+}
+
+int parse_decode_overlap_json(const nlohmann::json& v, std::string_view param) {
+    if (v.is_string()) return parse_decode_overlap_string(v.get<std::string>(), param);
+    if (v.is_number_integer() && !v.is_boolean()) {
+        if (v.is_number_unsigned()) {
+            const std::uint64_t u = v.get<std::uint64_t>();
+            if (u == 0 || u > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
+                throw cli::BadRequest("'" + std::string(param) + "' must be a positive integer",
+                                      std::string(param));
+            }
+            return static_cast<int>(u);
+        }
+        const std::int64_t iv = v.get<std::int64_t>();
+        if (iv <= 0 || iv > static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
+            throw cli::BadRequest("'" + std::string(param) + "' must be a positive integer",
+                                  std::string(param));
+        }
+        return static_cast<int>(iv);
+    }
+    throw cli::BadRequest("'" + std::string(param) + "' must be 'auto' or a positive integer",
+                          std::string(param));
+}
+
+double parse_decode_fps_string(std::string_view raw) {
+    const std::string trimmed = std::string(parse::trim(raw));
+    if (trimmed.empty()) throw cli::BadRequest("'fps' must not be empty", "fps");
+    const double v = parse::number<double>("fps", raw, trimmed);
+    if (!std::isfinite(v) || v <= 0.0) {
+        throw cli::BadRequest("'fps' must be a positive finite number", "fps");
+    }
+    return v;
+}
+
+double parse_decode_fps_json(const nlohmann::json& v) {
+    if (v.is_number() && !v.is_boolean()) {
+        const double d = v.get<double>();
+        if (!std::isfinite(d) || d <= 0.0) {
+            throw cli::BadRequest("'fps' must be a positive finite number", "fps");
+        }
+        return d;
+    }
+    if (v.is_string()) return parse_decode_fps_string(v.get<std::string>());
+    throw cli::BadRequest("'fps' must be a positive finite number", "fps");
+}
+
+std::string materialize_latent_bytes(const fs::path& work_dir, cli::ScopedTempFiles& temps,
+                                     std::atomic<std::uint64_t>& seq, std::string_view bytes) {
+    if (bytes.empty()) {
+        throw cli::BadRequest("'segments' upload is empty", "segments");
+    }
+    const std::uint64_t n = seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    const fs::path dst =
+        work_dir / parse::path_from_utf8("lat_" + std::to_string(n) + "_" +
+                                         std::to_string(cli::random_seed()) + ".safetensors");
+    std::FILE* fp = os::open_file_write(dst);
+    const bool ok =
+        fp != nullptr && (std::fwrite(bytes.data(), 1, bytes.size(), fp) == bytes.size());
+    const bool closed = fp == nullptr || std::fclose(fp) == 0;
+    if (!ok || !closed) {
+        std::error_code ec;
+        fs::remove(dst, ec);
+        throw std::runtime_error("cannot write temporary latent file");
+    }
+    temps.paths.push_back(dst);
+    return parse::utf8_from_path(dst);
+}
+
+engine::DecodeLatentInput resolve_latent_string(std::string_view raw, std::size_t index,
+                                                 bool allow_local_paths,
+                                                 const fs::path& work_dir,
+                                                 cli::ScopedTempFiles& temps,
+                                                 std::atomic<std::uint64_t>& seq,
+                                                 bool& has_explicit_overlap) {
+    has_explicit_overlap = false;
+    if (raw.empty()) {
+        throw cli::BadRequest("'segments' entry must not be empty", "segments");
+    }
+    if (raw.starts_with("data:")) {
+        const std::size_t comma = raw.find(',');
+        if (comma == std::string_view::npos) {
+            throw cli::BadRequest("malformed data URI for 'segments'", "segments");
+        }
+        const std::string_view meta = raw.substr(5, comma - 5);
+        if (parse::ascii_lower(meta).find(";base64") == std::string_view::npos) {
+            throw cli::BadRequest("data URI for 'segments' must use ;base64", "segments");
+        }
+        const std::string decoded = cli::base64::decode(raw.substr(comma + 1));
+        engine::DecodeLatentInput in;
+        in.path = parse::path_from_utf8(materialize_latent_bytes(work_dir, temps, seq, decoded));
+        return in;
+    }
+    if (!allow_local_paths) {
+        throw cli::BadRequest(
+            "local file paths are not allowed over HTTP for 'segments'; use multipart upload or data URI",
+            "segments", 400, "invalid_value");
+    }
+    const std::vector<std::string_view> tokens = parse::split_colon_modifiers(raw);
+    if (tokens.empty() || tokens[0].empty()) {
+        throw cli::BadRequest("empty latent segment path", "segments");
+    }
+    engine::DecodeLatentInput in;
+    in.path = parse::path_from_utf8(tokens[0]);
+    for (std::size_t ti = 1; ti < tokens.size(); ++ti) {
+        const std::string_view tok = tokens[ti];
+        if (tok.empty()) {
+            throw cli::BadRequest("empty modifier after ':' in segment entry", "segments");
+        }
+        const std::string low_tok = parse::ascii_lower(tok);
+        if (low_tok.starts_with("overlap=")) {
+            if (index == 0) {
+                throw cli::BadRequest(":overlap= is not allowed on the first segment", "overlap");
+            }
+            if (has_explicit_overlap) {
+                throw cli::BadRequest("duplicate :overlap= modifier in segment entry", "overlap");
+            }
+            has_explicit_overlap = true;
+            in.overlap_frames = parse_decode_overlap_string(tok.substr(8), "overlap");
+        } else {
+            throw cli::BadRequest(
+                "unknown segment modifier ':" + std::string(tok) + "' (expected :overlap=<N|auto>)",
+                "segments");
+        }
+    }
+    std::error_code ec;
+    if (!fs::is_regular_file(in.path, ec)) {
+        throw cli::BadRequest("latent segment file not found or not a regular file", "segments");
+    }
+    return in;
+}
+
+serve::RenderBackend::DecodeFamilyCaps probe_and_validate_latent_segments(
+    std::span<const engine::DecodeLatentInput> inputs,
+    const serve::RenderBackend& backend,
+    std::string& family_name_out) {
+    if (inputs.empty()) {
+        throw cli::BadRequest("at least one latent segment is required", "segments");
+    }
+    auto lookup_caps = [&](std::string_view raw) -> serve::RenderBackend::DecodeFamilyCaps {
+        if (backend.decode_family_caps) return backend.decode_family_caps(raw);
+        serve::RenderBackend::DecodeFamilyCaps caps;
+        caps.supported = true;
+        caps.canonical_family = std::string(raw);
+        caps.max_segments = k_max_decode_segments;
+        caps.default_fps = k_default_video_fps;
+        return caps;
+    };
+
+    serve::RenderBackend::DecodeFamilyCaps caps0;
+    family_name_out.clear();
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+        std::error_code ec;
+        if (!fs::is_regular_file(inputs[i].path, ec)) {
+            throw cli::BadRequest(
+                std::format("segment {} file is missing or not a regular file", i), "segments");
+        }
+        std::optional<Safetensors> st_opt;
+        try {
+            st_opt.emplace(inputs[i].path);
+        } catch (const std::exception& e) {
+            throw cli::BadRequest(
+                std::format("invalid safetensors file for segment {}: {}", i,
+                            parse::strip_path_prefix(e.what(), inputs[i].path)),
+                "segments");
+        }
+        const Safetensors& st = *st_opt;
+        std::string raw_fam;
+        if (const auto it = st.metadata().find("family"); it != st.metadata().end()) {
+            raw_fam = parse::ascii_lower(parse::trim(it->second));
+        }
+        if (raw_fam.empty()) {
+            const auto fmt_it = st.metadata().find("format");
+            if (fmt_it != st.metadata().end() && parse::trim(fmt_it->second) == "tela_av_latent_v1") {
+                raw_fam = "tela_av_latent_v1";
+            } else {
+                throw cli::BadRequest(
+                    std::format("segment {} is missing 'family' metadata (expected a tela latent file)", i),
+                    "segments");
+            }
+        }
+        serve::RenderBackend::DecodeFamilyCaps cur_caps = lookup_caps(raw_fam);
+        if (!cur_caps.supported) {
+            throw cli::BadRequest(
+                std::format("unsupported latent family '{}' for decode", raw_fam), "segments");
+        }
+        const std::string cur_fam =
+            cur_caps.canonical_family.empty() ? raw_fam : cur_caps.canonical_family;
+        if (i == 0) {
+            family_name_out = cur_fam;
+            caps0 = std::move(cur_caps);
+        } else if (cur_fam != family_name_out) {
+            throw cli::BadRequest(
+                std::format("cannot mix latent families '{}' and '{}' across segments",
+                            family_name_out, cur_fam),
+                "segments");
+        }
+    }
+    const std::size_t max_segs =
+        caps0.max_segments > 0 ? std::min(caps0.max_segments, k_max_decode_segments)
+                               : k_max_decode_segments;
+    if (inputs.size() > max_segs) {
+        throw cli::BadRequest(
+            std::format("at most {} latent segments are supported for family '{}', got {}",
+                        max_segs, family_name_out, inputs.size()),
+            "segments");
+    }
+    return caps0;
+}
+
+void apply_decode_option_pair(std::string_view pair, std::optional<double>& fps_out) {
+    const auto [raw_k, raw_v, has_eq] = parse::split_pair(pair, true);
+    std::string key = parse::ascii_lower(parse::trim(raw_k));
+    std::replace(key.begin(), key.end(), '_', '-');
+    if (key.empty() || !has_eq) {
+        throw cli::BadRequest("option entry must have key=value form", "options");
+    }
+    if (key == "fps") {
+        if (fps_out.has_value()) {
+            throw cli::BadRequest("duplicate 'fps' specified", "fps");
+        }
+        fps_out = parse_decode_fps_string(raw_v);
+        return;
+    }
+    throw cli::BadRequest(
+        "option '" + key +
+            "' is configured at server startup and is not allowed per request on /v1/videos/decode",
+        "options", 400, "invalid_value");
+}
+
+void apply_decode_multipart_options(std::string_view raw, std::optional<double>& fps_out) {
+    const std::string_view trimmed = parse::trim(raw);
+    if (trimmed.starts_with('[')) {
+        nlohmann::json arr;
+        try {
+            arr = parse::json_checked(trimmed);
+        } catch (const std::exception& e) {
+            throw cli::BadRequest(std::string("invalid JSON in 'options': ") + e.what(), "options");
+        }
+        if (!arr.is_array()) {
+            throw cli::BadRequest("'options' must be an array of strings", "options");
+        }
+        for (const auto& item : arr) {
+            if (!item.is_string()) {
+                throw cli::BadRequest("'options' entries must be strings", "options");
+            }
+            apply_decode_option_pair(item.get<std::string>(), fps_out);
+        }
+        return;
+    }
+    apply_decode_option_pair(trimmed, fps_out);
+}
+
+void parse_decode_overlaps_array(const nlohmann::json& arr,
+                                 std::vector<std::optional<int>>& overlaps_out) {
+    if (!arr.is_array()) {
+        throw cli::BadRequest("'overlaps' must be an array", "overlaps");
+    }
+    overlaps_out.clear();
+    overlaps_out.reserve(arr.size());
+    for (std::size_t i = 0; i < arr.size(); ++i) {
+        if (arr[i].is_null()) {
+            overlaps_out.push_back(std::nullopt);
+            continue;
+        }
+        if (i == 0) {
+            throw cli::BadRequest("overlaps[0] must be null (no overlap before segment 0)",
+                                  "overlaps");
+        }
+        overlaps_out.push_back(parse_decode_overlap_json(arr[i], "overlaps"));
+    }
+}
+
 }  // namespace
 
 void Server::on_videos_create(const HttpRequest& req, std::string_view remix_from,
@@ -94,6 +423,12 @@ void Server::on_videos_create(const HttpRequest& req, std::string_view remix_fro
             }
             throw cli::BadRequest("video job must be completed before remixing", "video_id", 400,
                                   "invalid_value");
+        }
+        const std::string src_ext = artifact_ext_lower(src_pin.local_path());
+        if (!is_video_artifact_ext(src_ext)) {
+            throw cli::BadRequest(
+                "only video artifacts can be remixed (got '" + src_ext + "')", "video_id", 400,
+                "invalid_value");
         }
         job.remixed_from_video_id = std::string(remix_from);
         remix_source_path = parse::utf8_from_path(src_pin.local_path());
@@ -359,6 +694,328 @@ void Server::on_videos_create(const HttpRequest& req, std::string_view remix_fro
                  t0);
 }
 
+void Server::on_videos_decode(const HttpRequest& req, AsyncResponseHandle handle,
+                              std::string_view req_id, Clock::SteadyPoint t0) {
+    const fetch::ScopedOffline no_remote_fetch;
+
+    RequestPin pin = admit_or_reject_503(req, handle, RouteId::videos_decode, req_id, t0);
+    if (!pin) return;
+
+    if (!router_.backend().decode_latents) {
+        finish_async(req, handle, RouteId::videos_decode,
+                     fail(501, "latent decode backend is not configured", {}, "not_implemented"),
+                     req_id, t0);
+        return;
+    }
+
+    cli::ScopedTempFiles temps;
+    engine::DecodeBuild build;
+    build.video_encode = router_.backend().default_video_encode;
+    std::vector<bool> explicit_overlap;
+    std::optional<int> default_overlap;
+    std::optional<std::vector<std::optional<int>>> overlaps_array;
+    std::string out_ext = ".mp4";
+    bool has_output_format = false;
+    bool has_segments_field = false;
+    bool has_latents_field = false;
+    std::optional<double> req_fps;
+
+    if (is_multipart_request(req)) {
+        const MultipartResult mp = MultipartForm::parse(req.header("Content-Type"), req.body);
+        if (!mp.ok) throw ServeError(mp.status, mp.error);
+
+        for (const MultipartPart& part : mp.form.parts()) {
+            const std::string norm = parse::ascii_lower(part.name);
+            if (norm == "segments" || norm == "segments[]" || norm == "segment" ||
+                norm == "latents" || norm == "latents[]" || norm == "latent") {
+                const bool is_lat_alias = (norm == "latents" || norm == "latents[]" || norm == "latent");
+                if (is_lat_alias) has_latents_field = true;
+                else has_segments_field = true;
+                if (has_segments_field && has_latents_field) {
+                    throw cli::BadRequest("pass either 'segments' or 'latents', not both",
+                                          "segments");
+                }
+                if (build.inputs.size() >= k_max_decode_segments) {
+                    throw cli::BadRequest(
+                        std::format("at most {} latent segments are supported",
+                                    k_max_decode_segments),
+                        "segments");
+                }
+                const std::size_t idx = build.inputs.size();
+                if (part.is_binary() || !part.filename.empty()) {
+                    engine::DecodeLatentInput in;
+                    in.path = parse::path_from_utf8(
+                        materialize_latent_bytes(work_dir_, temps, seq_, part.bytes()));
+                    build.inputs.push_back(std::move(in));
+                    explicit_overlap.push_back(false);
+                } else {
+                    bool has_exp = false;
+                    build.inputs.push_back(resolve_latent_string(
+                        part.bytes(), idx, config_.allow_local_paths, work_dir_, temps, seq_,
+                        has_exp));
+                    explicit_overlap.push_back(has_exp);
+                }
+            } else if (norm == "output_format" || norm == "format") {
+                if (has_output_format) {
+                    throw cli::BadRequest("duplicate 'output_format' / 'format' parameter",
+                                          "output_format");
+                }
+                has_output_format = true;
+                out_ext = normalize_decode_output_format(part.bytes());
+            } else if (norm == "overlap") {
+                if (default_overlap.has_value()) {
+                    throw cli::BadRequest("duplicate 'overlap' parameter", "overlap");
+                }
+                default_overlap = parse_decode_overlap_string(part.bytes(), "overlap");
+            } else if (norm == "overlaps") {
+                if (overlaps_array.has_value()) {
+                    throw cli::BadRequest("duplicate 'overlaps' parameter", "overlaps");
+                }
+                nlohmann::json arr;
+                try {
+                    arr = parse::json_checked(part.bytes());
+                } catch (const std::exception& e) {
+                    throw cli::BadRequest(std::string("invalid JSON in 'overlaps': ") + e.what(),
+                                          "overlaps");
+                }
+                std::vector<std::optional<int>> parsed_ov;
+                parse_decode_overlaps_array(arr, parsed_ov);
+                overlaps_array = std::move(parsed_ov);
+            } else if (norm == "fps") {
+                if (req_fps.has_value()) {
+                    throw cli::BadRequest("duplicate 'fps' parameter", "fps");
+                }
+                req_fps = parse_decode_fps_string(part.bytes());
+            } else if (norm == "crf") {
+                build.video_encode.crf = parse_int_range(part.bytes(), "crf", 0, 51);
+            } else if (norm == "pix_fmt") {
+                build.video_encode.pix_fmt = std::string(parse::trim(part.bytes()));
+            } else if (norm == "video_codec") {
+                build.video_encode.codec = std::string(parse::trim(part.bytes()));
+            } else if (norm == "video_preset") {
+                build.video_encode.preset = std::string(parse::trim(part.bytes()));
+            } else if (norm == "options" || norm == "options[]") {
+                apply_decode_multipart_options(part.bytes(), req_fps);
+            } else {
+                throw cli::BadRequest("unknown parameter '" + part.name + "'", part.name, 400,
+                                      "unknown_parameter");
+            }
+        }
+    } else {
+        nlohmann::json j = parse_json_object(req.body);
+        for (const auto& [k, v] : j.items()) {
+            if (k == "segments" || k == "latents") {
+                if (v.is_null()) continue;
+                if (k == "latents") has_latents_field = true;
+                else has_segments_field = true;
+                if (has_segments_field && has_latents_field) {
+                    throw cli::BadRequest("pass either 'segments' or 'latents', not both",
+                                          "segments");
+                }
+                if (!v.is_array()) {
+                    throw cli::BadRequest("'" + k + "' must be an array", k);
+                }
+                if (v.size() > k_max_decode_segments) {
+                    throw cli::BadRequest(
+                        std::format("at most {} latent segments are supported, got {}",
+                                    k_max_decode_segments, v.size()),
+                        k);
+                }
+                build.inputs.reserve(v.size());
+                explicit_overlap.reserve(v.size());
+                for (std::size_t idx = 0; idx < v.size(); ++idx) {
+                    const auto& item = v[idx];
+                    if (item.is_string()) {
+                        bool has_exp = false;
+                        build.inputs.push_back(resolve_latent_string(
+                            item.get<std::string>(), idx, config_.allow_local_paths, work_dir_,
+                            temps, seq_, has_exp));
+                        explicit_overlap.push_back(has_exp);
+                    } else if (item.is_object()) {
+                        for (const auto& [ik, _] : item.items()) {
+                            if (ik != "data" && ik != "overlap" && ik != "filename") {
+                                throw cli::BadRequest(
+                                    "unknown field '" + ik + "' in segment object", k, 400,
+                                    "unknown_parameter");
+                            }
+                        }
+                        if (!item.contains("data") || !item["data"].is_string()) {
+                            throw cli::BadRequest("segment object requires string 'data'", k);
+                        }
+                        if (item.contains("filename") && !item["filename"].is_null() &&
+                            !item["filename"].is_string()) {
+                            throw cli::BadRequest("'filename' in segment object must be a string",
+                                                  k);
+                        }
+                        bool has_exp = false;
+                        engine::DecodeLatentInput in = resolve_latent_string(
+                            item["data"].get<std::string>(), idx, config_.allow_local_paths,
+                            work_dir_, temps, seq_, has_exp);
+                        if (item.contains("overlap") && !item["overlap"].is_null()) {
+                            if (idx == 0) {
+                                throw cli::BadRequest(
+                                    "overlap is not allowed on the first segment", "overlap");
+                            }
+                            if (has_exp) {
+                                throw cli::BadRequest(
+                                    "duplicate overlap specified on segment object", "overlap");
+                            }
+                            has_exp = true;
+                            in.overlap_frames = parse_decode_overlap_json(item["overlap"], "overlap");
+                        }
+                        build.inputs.push_back(std::move(in));
+                        explicit_overlap.push_back(has_exp);
+                    } else {
+                        throw cli::BadRequest(
+                            "'" + k + "' entries must be strings or objects", k);
+                    }
+                }
+            } else if (k == "output_format" || k == "format") {
+                if (v.is_null()) continue;
+                if (has_output_format) {
+                    throw cli::BadRequest("duplicate 'output_format' / 'format' parameter",
+                                          "output_format");
+                }
+                if (!v.is_string()) {
+                    throw cli::BadRequest("'" + k + "' must be a string", k);
+                }
+                has_output_format = true;
+                out_ext = normalize_decode_output_format(v.get<std::string>());
+            } else if (k == "overlap") {
+                if (v.is_null()) continue;
+                default_overlap = parse_decode_overlap_json(v, "overlap");
+            } else if (k == "overlaps") {
+                if (v.is_null()) continue;
+                std::vector<std::optional<int>> parsed_ov;
+                parse_decode_overlaps_array(v, parsed_ov);
+                overlaps_array = std::move(parsed_ov);
+            } else if (k == "fps") {
+                if (v.is_null()) continue;
+                if (req_fps.has_value()) {
+                    throw cli::BadRequest("duplicate 'fps' parameter", "fps");
+                }
+                req_fps = parse_decode_fps_json(v);
+            } else if (k == "crf") {
+                if (v.is_null()) continue;
+                build.video_encode.crf = parse_json_int_range(v, "crf", 0, 51);
+            } else if (k == "pix_fmt") {
+                if (v.is_null()) continue;
+                if (!v.is_string()) {
+                    throw cli::BadRequest("'pix_fmt' must be a string", "pix_fmt");
+                }
+                build.video_encode.pix_fmt = std::string(parse::trim(v.get<std::string>()));
+            } else if (k == "video_codec") {
+                if (v.is_null()) continue;
+                if (!v.is_string()) {
+                    throw cli::BadRequest("'video_codec' must be a string", "video_codec");
+                }
+                build.video_encode.codec = std::string(parse::trim(v.get<std::string>()));
+            } else if (k == "video_preset") {
+                if (v.is_null()) continue;
+                if (!v.is_string()) {
+                    throw cli::BadRequest("'video_preset' must be a string", "video_preset");
+                }
+                build.video_encode.preset = std::string(parse::trim(v.get<std::string>()));
+            } else if (k == "options") {
+                if (v.is_null()) continue;
+                if (!v.is_array()) {
+                    throw cli::BadRequest("'options' must be an array of strings", "options");
+                }
+                for (const auto& item : v) {
+                    if (!item.is_string()) {
+                        throw cli::BadRequest("'options' entries must be strings", "options");
+                    }
+                    apply_decode_option_pair(item.get<std::string>(), req_fps);
+                }
+            } else {
+                throw cli::BadRequest("unknown parameter '" + k + "'", k, 400,
+                                      "unknown_parameter");
+            }
+        }
+    }
+
+    if (build.inputs.empty()) {
+        throw cli::BadRequest("missing required 'segments' (at least one latent .safetensors input)",
+                              "segments");
+    }
+    if (overlaps_array.has_value()) {
+        if (overlaps_array->size() != build.inputs.size()) {
+            throw cli::BadRequest(
+                std::format("'overlaps' length ({}) must match 'segments' length ({})",
+                            overlaps_array->size(), build.inputs.size()),
+                "overlaps");
+        }
+        for (std::size_t idx = 1; idx < build.inputs.size(); ++idx) {
+            if (!(*overlaps_array)[idx].has_value()) continue;
+            if (explicit_overlap[idx]) {
+                throw cli::BadRequest(
+                    "pass per-segment overlap via either 'overlaps' or segment object/modifier, not both",
+                    "overlaps");
+            }
+            explicit_overlap[idx] = true;
+            build.inputs[idx].overlap_frames = *(*overlaps_array)[idx];
+        }
+    }
+    if (default_overlap.has_value() && *default_overlap >= 0) {
+        for (std::size_t idx = 1; idx < build.inputs.size(); ++idx) {
+            if (!explicit_overlap[idx]) build.inputs[idx].overlap_frames = *default_overlap;
+        }
+    }
+
+    try {
+        engine::validate_video_encode(build.video_encode);
+    } catch (const std::exception& e) {
+        throw cli::BadRequest(e.what(), "video_encode");
+    }
+
+    std::string family_name;
+    const serve::RenderBackend::DecodeFamilyCaps fam_caps =
+        probe_and_validate_latent_segments(build.inputs, router_.backend(), family_name);
+    if (req_fps.has_value()) {
+        if (fam_caps.allowed_fps.empty()) {
+            throw cli::BadRequest(
+                std::format("'fps' is not supported for '{}' latent decode", family_name), "fps");
+        }
+        const bool fps_ok = std::any_of(fam_caps.allowed_fps.begin(), fam_caps.allowed_fps.end(),
+                                        [&](double a) { return std::abs(*req_fps - a) < 1e-6; });
+        if (!fps_ok) {
+            std::string allowed_list;
+            for (std::size_t fi = 0; fi < fam_caps.allowed_fps.size(); ++fi) {
+                if (fi > 0) allowed_list += ", ";
+                allowed_list += std::format("{:g}", fam_caps.allowed_fps[fi]);
+            }
+            throw cli::BadRequest(
+                std::format("'fps' must be one of [{}] for '{}' latent decode", allowed_list,
+                            family_name),
+                "fps");
+        }
+        build.options.push_back("fps=" + std::format("{:g}", *req_fps));
+    }
+
+    JobSpec job;
+    job.id = next_id("vid");
+    job.model = router_.default_model();
+    job.fps = req_fps.value_or(fam_caps.default_fps > 0.0 ? fam_caps.default_fps : k_default_video_fps);
+    job.seconds = 0.0;
+    job.output_path = work_dir_ / parse::path_from_utf8(job.id + out_ext);
+    build.output = job.output_path;
+    job.decode_build = std::move(build);
+    for (fs::path& p : temps.paths) job.temp_files.push(std::move(p));
+    temps.paths.clear();
+
+    const std::optional<JobSnapshot> queued = router_.enqueue_video(std::move(job));
+    if (!queued.has_value()) {
+        metrics_.record_rejection(RejectReason::queue_full);
+        finish_async(req, handle, RouteId::videos_decode,
+                     fail(503, "video job queue is full", {{"Retry-After", "5"}},
+                          "service_unavailable"),
+                     req_id, t0);
+        return;
+    }
+    finish_async(req, handle, RouteId::videos_decode,
+                 json_response(202, format_video_job_json(*queued)), req_id, t0);
+}
+
 HttpResponse Server::on_videos_list(const HttpRequest& req) {
     int limit = 20;
     if (const auto raw_limit = query_param(req.query, "limit")) {
@@ -402,10 +1059,11 @@ void Server::on_videos_content(const HttpRequest& req, std::string_view video_id
                                AsyncResponseHandle handle, std::string_view req_id,
                                Clock::SteadyPoint t0) {
     const fetch::ScopedOffline no_remote_fetch;
+    std::string req_variant;
     if (const auto variant = query_param(req.query, "variant")) {
-        const std::string low = parse::ascii_lower(*variant);
-        if (!low.empty() && low != "video") {
-            throw cli::BadRequest("unsupported variant '" + low + "'", "variant");
+        req_variant = parse::ascii_lower(*variant);
+        if (!req_variant.empty() && req_variant != "video") {
+            throw cli::BadRequest("unsupported variant '" + req_variant + "'", "variant");
         }
     }
 
@@ -439,8 +1097,18 @@ void Server::on_videos_content(const HttpRequest& req, std::string_view video_id
                      req_id, t0);
         return;
     }
-    stream_pinned_file(req, std::move(handle), std::move(pin), "video/mp4",
-                       std::string(video_id) + ".mp4", req_id, RouteId::videos_content, t0);
+    std::string ext = artifact_ext_lower(pin.local_path());
+    if (ext.empty()) ext = ".mp4";
+    if (req_variant == "video" && !is_video_artifact_ext(ext)) {
+        finish_async(req, handle, RouteId::videos_content,
+                     fail(400, "variant 'video' is not available for artifact format '" + ext + "'",
+                          {}, "invalid_value", "variant"),
+                     req_id, t0);
+        return;
+    }
+    stream_pinned_file(req, std::move(handle), std::move(pin),
+                       content_type_for_artifact_ext(ext), std::string(video_id) + ext, req_id,
+                       RouteId::videos_content, t0);
 }
 
 HttpResponse Server::on_videos_preview(std::string_view video_id) {

@@ -332,6 +332,15 @@ struct RenderBackend {
     std::function<void(std::string_view)> log_sink;
     bool preload_codecs = false;
     bool strict_fastpath = false;
+    engine::VideoEncodeOptions default_video_encode{};
+
+    struct DecodeFamilyCaps {
+        bool supported = false;
+        std::string canonical_family;
+        std::size_t max_segments = 0;
+        double default_fps = 24.0;
+        std::vector<double> allowed_fps;
+    };
 
     std::function<nlohmann::json()> list_models;
     std::function<nlohmann::json()> list_refmods;
@@ -347,6 +356,9 @@ struct RenderBackend {
     std::function<cli::RenderResult(const cli::RenderSpec&, const RenderContext&)> render;
     std::function<ImageRenderResult(const ImageRenderRequest&, const RenderContext&)> render_image;
     std::function<VideoRenderResult(const VideoRenderRequest&, const RenderContext&)> render_video;
+    std::function<DecodeFamilyCaps(std::string_view family)> decode_family_caps;
+    std::function<engine::DecodeSummary(const engine::DecodeBuild&, const RenderContext&)>
+        decode_latents;
     std::function<LegacyRenderResult(const LegacyRenderRequest&, const RenderContext&)> render_legacy;
 };
 

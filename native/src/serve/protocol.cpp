@@ -10,13 +10,6 @@
 namespace tela::serve {
 namespace {
 
-std::string format_seconds_str(double sec) {
-    if (!(sec > 0.0)) return "0";
-    const double rounded = std::round(sec);
-    return std::abs(sec - rounded) < 0.05 ? std::to_string(static_cast<long long>(rounded))
-                                          : std::format("{:.2f}", sec);
-}
-
 bool has_header_ci(const std::vector<std::pair<std::string, std::string>>& headers,
                    std::string_view name) noexcept {
     for (const auto& [k, _] : headers) {
@@ -26,6 +19,13 @@ bool has_header_ci(const std::vector<std::pair<std::string, std::string>>& heade
 }
 
 }  // namespace
+
+std::string format_seconds_str(double sec) {
+    if (!(sec > 0.0)) return "0";
+    const double rounded = std::round(sec);
+    return std::abs(sec - rounded) < 0.05 ? std::to_string(static_cast<long long>(rounded))
+                                          : std::format("{:.2f}", sec);
+}
 
 nlohmann::json parse_json_object(std::string_view raw, std::size_t max_bytes, int max_depth) {
     nlohmann::json j = parse::json_checked(raw, max_bytes, max_depth);

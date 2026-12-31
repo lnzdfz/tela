@@ -159,6 +159,7 @@ struct JobSpec {
     std::vector<cli::ShotEntry> shots;
     const engine::Family* family = nullptr;
     bool has_render_spec = false;
+    std::optional<engine::DecodeBuild> decode_build;
     TempFiles temp_files;
     std::vector<ArtifactPin> ref_pins;
 };
@@ -194,6 +195,7 @@ struct JobSnapshot {
     std::vector<cli::ShotEntry> shots;
     const engine::Family* family = nullptr;
     bool has_render_spec = false;
+    std::optional<engine::DecodeBuild> decode_build;
 };
 
 struct ClaimedJob {

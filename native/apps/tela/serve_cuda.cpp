@@ -5,6 +5,7 @@
 #include "core/checked.h"
 #include "core/fetch.h"
 #include "core/os.h"
+#include "core/safetensors.h"
 #include "core/scope_guard.h"
 #include "engine/media.h"
 #include "engine/options.h"
@@ -90,6 +91,86 @@ std::size_t estimate_refs_host_bytes(const RefBundle& refs, int frames, double c
     if (!ec && sz > 0) total = vram::sat_add(total, std::size_t(sz) * 2u);
   }
   return total;
+}
+
+std::string peek_decode_family(const std::vector<engine::DecodeLatentInput>& inputs) {
+  if (inputs.empty()) return {};
+  try {
+    const Safetensors st(inputs[0].path);
+    if (const auto it = st.metadata().find("family"); it != st.metadata().end()) {
+      const std::string cur = ascii_lower(parse::trim(it->second));
+      if (!cur.empty()) return cur;
+    }
+    if (const auto fmt = st.metadata().find("format");
+        fmt != st.metadata().end() && parse::trim(fmt->second) == "tela_av_latent_v1") {
+      return "h3";
+    }
+  } catch (...) {
+  }
+  return {};
+}
+
+std::string sanitize_decode_error(std::string msg, const engine::DecodeBuild& req) {
+  auto replace_all = [&](const std::string& needle, std::string_view replacement) {
+    if (needle.empty()) return;
+    std::size_t pos = 0;
+    while ((pos = msg.find(needle, pos)) != std::string::npos) {
+      msg.replace(pos, needle.size(), replacement);
+      pos += replacement.size();
+    }
+  };
+  for (std::size_t i = 0; i < req.inputs.size(); ++i) {
+    replace_all(parse::utf8_from_path(req.inputs[i].path),
+                "segment " + std::to_string(i));
+  }
+  if (!req.output.empty()) {
+    replace_all(parse::utf8_from_path(req.output), "<output>");
+    if (!req.output.parent_path().empty()) {
+      replace_all(parse::utf8_from_path(req.output.parent_path()), "<work_dir>");
+    }
+  }
+  return msg;
+}
+
+std::vector<std::string> build_decode_startup_options(std::span<const std::string> engine_options,
+                                                      const fs::path& models_dir, int device,
+                                                      const engine::Family* fam,
+                                                      std::string_view family_name) {
+  std::vector<std::string> out;
+  bool has_models = false;
+  bool has_device = false;
+  for (const std::string& opt : engine_options) {
+    const auto [raw_k, raw_v, has_eq] = parse::split_pair(opt, true);
+    if (!has_eq) continue;
+    std::string key = ascii_lower(parse::trim(raw_k));
+    std::replace(key.begin(), key.end(), '_', '-');
+    if (key == "models") {
+      has_models = true;
+      out.push_back(opt);
+    } else if (key == "device") {
+      has_device = true;
+      out.push_back(opt);
+    } else if (key == "vram-budget" || key == "ram-budget" || key == "spill-dir") {
+      out.push_back(opt);
+    } else if (key == "quant") {
+      std::string part = ascii_lower(parse::trim(raw_v.substr(0, raw_v.find('='))));
+      std::replace(part.begin(), part.end(), '_', '-');
+      if (family_name == "h3" && part == "vae-video-dec") out.push_back(opt);
+    } else if (fam != nullptr) {
+      if (const engine::OptionDef* def = find_known_option(key, fam);
+          def && def->kind == engine::OptionKind::model_asset && def->model_subdir &&
+          std::string_view(def->model_subdir) == "vae") {
+        out.push_back(opt);
+      }
+    }
+  }
+  if (!has_models && !models_dir.empty()) {
+    out.push_back("models=" + parse::utf8_from_path(models_dir));
+  }
+  if (!has_device) {
+    out.push_back("device=" + std::to_string(device));
+  }
+  return out;
 }
 
 serve::ResidencyInfo to_serve_residency(const engine::ResidencyStatus& rs) noexcept {
@@ -953,6 +1034,7 @@ serve::RenderBackend CudaServeRuntime::make_backend() {
   backend.log_format = cfg_.log_format;
   backend.preload_codecs = serves_preloaded_codecs(policy_.global_options);
   backend.strict_fastpath = serves_strict_fastpath(policy_.global_options);
+  backend.default_video_encode = cfg_.video_encode;
 
   backend.resolve_spec = [this](std::string_view model) -> std::optional<engine::ModelSpec> {
     std::string def_m;
@@ -1006,6 +1088,42 @@ serve::RenderBackend CudaServeRuntime::make_backend() {
   backend.cancel_hook = [this] { cancel_active_engine(); };
   backend.render = [this](const RenderSpec& job, const serve::RenderContext& ctx) {
     return execute_render(job, ctx);
+  };
+  backend.decode_family_caps = [](std::string_view raw_family)
+      -> serve::RenderBackend::DecodeFamilyCaps {
+    const std::string low = ascii_lower(parse::trim(raw_family));
+    if (low == "h3" || low == "tela_av_latent_v1") {
+      return {true, "h3", 64, 24.0, {}};
+    }
+    if (low == "magi2") {
+      return {true, "magi2", 256, 25.0, {12.5, 25.0}};
+    }
+    return {};
+  };
+  backend.decode_latents =
+      [this](const engine::DecodeBuild& req,
+             const serve::RenderContext& ctx) -> engine::DecodeSummary {
+    const fetch::ScopedOffline no_remote_fetch;
+    const std::string fam_name = peek_decode_family(req.inputs);
+    const engine::Family* fam = find_family_by_name(fam_name);
+
+    engine::DecodeBuild local_req;
+    local_req.inputs = req.inputs;
+    local_req.output = req.output;
+    local_req.video_encode = req.video_encode;
+    local_req.options =
+        build_decode_startup_options(cfg_.engine_options, models_dir_, cfg_.device, fam, fam_name);
+    local_req.options.insert(local_req.options.end(), req.options.begin(), req.options.end());
+
+    std::lock_guard rlk(render_mu_);
+    if (ctx.check_cancelled()) throw std::runtime_error("cancelled");
+    try {
+      return engine::decode_latents(local_req);
+    } catch (const parse::ValidationError& e) {
+      throw parse::ValidationError(sanitize_decode_error(e.what(), local_req), e.param);
+    } catch (const std::exception& e) {
+      throw std::runtime_error(sanitize_decode_error(e.what(), local_req));
+    }
   };
   return backend;
 }
