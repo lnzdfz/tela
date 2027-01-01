@@ -335,6 +335,7 @@ add_library(tela_options_host STATIC
   src/models/common/window.cpp
   src/plan/settings.cpp
   src/engine/options.cpp
+  src/engine/decode_probe.cpp
   src/engine/probe_host.cpp
 )
 tela_apply_warnings(tela_options_host)
