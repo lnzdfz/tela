@@ -33,6 +33,7 @@
 #include "models/magi2/quant_plan.h"
 #include "models/magi2/quantize.h"
 #include "models/magi2/ref_media.h"
+#include "models/magi2/stitch.h"
 #include "models/magi2/resume.h"
 #include "models/magi2/sampling.h"
 #include "models/magi2/schedule.h"
@@ -2404,6 +2405,11 @@ engine::Family family() {
   f.create = +[]() -> std::unique_ptr<engine::Pipeline> { return std::make_unique<Magi2Pipeline>(); };
   f.quantize = &run_quantize;
   f.decode_latents = &decode::latents;
+  f.decode_spec.supported = true;
+  f.decode_spec.max_segments = static_cast<std::size_t>(k_max_stitch_segments);
+  f.decode_spec.default_fps = 25.0;
+  f.decode_spec.allowed_fps = {12.5, 25.0};
+  f.decode_spec.allowed_fps_count = 2;
   f.build_refmod = &build_refmod;
   return f;
 }

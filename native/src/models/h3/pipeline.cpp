@@ -20,6 +20,7 @@
 #include "gpu/memory_plan.h"
 #include "gpu/profile.h"
 #include "models/h3/adaln_prune.h"
+#include "models/h3/av_latent.h"
 #include "models/h3/codecopsd.h"
 #include "models/h3/controlnet.h"
 #include "models/h3/dit_graph.h"
@@ -1786,6 +1787,11 @@ const engine::Family& family() {
       .create = []() -> std::unique_ptr<engine::Pipeline> { return std::make_unique<H3Pipeline>(); },
       .quantize = &quantize_model,
       .decode_latents = &decode_latents,
+      .decode_spec = {.supported = true,
+                      .max_segments = av_latent::k_max_stitch_segments,
+                      .default_fps = 24.0,
+                      .legacy_format = "tela_av_latent_v1",
+                      .quant_part = "vae-video-dec"},
       .build_refmod = &build_refmod,
       .guide_decode_scale = &guide_decode_scale,
       .gazer_available = &engine::has_codec_gazer,

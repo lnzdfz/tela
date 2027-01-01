@@ -362,6 +362,7 @@ target_link_libraries(tela_families_stub_host PUBLIC tela_core_host seppia_weigh
 
 add_library(tela_serve_host STATIC
   src/serve/admin.cpp
+  src/serve/decode.cpp
   src/serve/http.cpp
   src/serve/images.cpp
   src/serve/jobs.cpp
@@ -1024,7 +1025,7 @@ if(TELA_TESTS)
   tela_add_host_test(serve_admin tests/cpu/serve/admin.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host MT RUN_SERIAL)
   tela_add_host_test(serve_async_sse tests/cpu/serve/async_sse.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host MT RUN_SERIAL)
   target_compile_definitions(test_serve_async_sse PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
-  tela_add_host_test(serve_decode tests/cpu/serve/decode.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host MT RUN_SERIAL)
+  tela_add_host_test(serve_decode tests/cpu/serve/decode.cpp tela_serve_host tela_spec_host tela_options_host MT RUN_SERIAL)
   tela_add_host_test(serve_multipart tests/cpu/serve/multipart.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host)
   target_compile_definitions(test_serve_multipart PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
   tela_add_host_test(serve_queue tests/cpu/serve/queue.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host MT RUN_SERIAL)

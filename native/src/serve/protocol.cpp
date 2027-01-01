@@ -178,6 +178,7 @@ nlohmann::json format_video_job_json(const JobSnapshot& snap) {
             snap.error_message.has_value() ? *snap.error_message : std::string("cancelled");
         err_json = nlohmann::json{{"code", err_code}, {"message", err_msg}};
     }
+    const bool is_decode = snap.decode_build.has_value();
     const double fps = snap.fps > 0.0 ? snap.fps : 24.0;
     const double sec_val =
         snap.seconds > 0.0 ? snap.seconds : (snap.frames > 0 ? double(snap.frames) / fps : 4.0);
@@ -198,12 +199,16 @@ nlohmann::json format_video_job_json(const JobSnapshot& snap) {
          snap.remixed_from_video_id ? nlohmann::json(*snap.remixed_from_video_id)
                                     : nlohmann::json(nullptr)},
         {"elapsed_s", snap.elapsed_s},
-        {"size", size_str},
         {"frames", snap.frames},
-        {"seconds", format_seconds_str(sec_val)},
         {"error", std::move(err_json)},
         {"preview_available", snap.preview.png != nullptr},
     };
+    if (!is_decode || !snap.size_label.empty()) {
+        j["size"] = size_str;
+    }
+    if (!is_decode || snap.seconds > 0.0 || snap.frames > 0) {
+        j["seconds"] = format_seconds_str(sec_val);
+    }
     if (!snap.shots.empty()) j["shots_count"] = snap.shots.size();
     if (snap.preview.png) j["preview_seq"] = snap.preview.seq;
     if (snap.meta_json.is_object()) {

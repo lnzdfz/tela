@@ -93,23 +93,6 @@ std::size_t estimate_refs_host_bytes(const RefBundle& refs, int frames, double c
   return total;
 }
 
-std::string peek_decode_family(const std::vector<engine::DecodeLatentInput>& inputs) {
-  if (inputs.empty()) return {};
-  try {
-    const Safetensors st(inputs[0].path);
-    if (const auto it = st.metadata().find("family"); it != st.metadata().end()) {
-      const std::string cur = ascii_lower(parse::trim(it->second));
-      if (!cur.empty()) return cur;
-    }
-    if (const auto fmt = st.metadata().find("format");
-        fmt != st.metadata().end() && parse::trim(fmt->second) == "tela_av_latent_v1") {
-      return "h3";
-    }
-  } catch (...) {
-  }
-  return {};
-}
-
 std::string sanitize_decode_error(std::string msg, const engine::DecodeBuild& req) {
   auto replace_all = [&](const std::string& needle, std::string_view replacement) {
     if (needle.empty()) return;
@@ -134,8 +117,7 @@ std::string sanitize_decode_error(std::string msg, const engine::DecodeBuild& re
 
 std::vector<std::string> build_decode_startup_options(std::span<const std::string> engine_options,
                                                       const fs::path& models_dir, int device,
-                                                      const engine::Family* fam,
-                                                      std::string_view family_name) {
+                                                      const engine::Family* family) {
   std::vector<std::string> out;
   bool has_models = false;
   bool has_device = false;
@@ -155,9 +137,12 @@ std::vector<std::string> build_decode_startup_options(std::span<const std::strin
     } else if (key == "quant") {
       std::string part = ascii_lower(parse::trim(raw_v.substr(0, raw_v.find('='))));
       std::replace(part.begin(), part.end(), '_', '-');
-      if (family_name == "h3" && part == "vae-video-dec") out.push_back(opt);
-    } else if (fam != nullptr) {
-      if (const engine::OptionDef* def = find_known_option(key, fam);
+      if (family != nullptr && family->decode_spec.quant_part != nullptr &&
+          part == family->decode_spec.quant_part) {
+        out.push_back(opt);
+      }
+    } else if (family != nullptr) {
+      if (const engine::OptionDef* def = find_known_option(key, family);
           def && def->kind == engine::OptionKind::model_asset && def->model_subdir &&
           std::string_view(def->model_subdir) == "vae") {
         out.push_back(opt);
@@ -687,7 +672,20 @@ void CudaServeRuntime::probe_start_free_startup() {
 
 void CudaServeRuntime::cancel_active_engine() noexcept {
   std::lock_guard lk(cancel_mu_);
-  if (eng_ != nullptr) tela_cancel(eng_);
+  if (decode_active_) {
+    decode_cancel_.store(true, std::memory_order_release);
+  } else if (eng_ != nullptr) {
+    tela_cancel(eng_);
+  }
+}
+
+void CudaServeRuntime::park_engine_locked() {
+  if (eng_ == nullptr) {
+    vram_resident_.store(false, std::memory_order_release);
+    return;
+  }
+  if (tela_free_vram(eng_)) throw std::runtime_error(tela_error(eng_));
+  vram_resident_.store(false, std::memory_order_release);
 }
 
 void CudaServeRuntime::close_engine() noexcept {
@@ -1077,46 +1075,54 @@ serve::RenderBackend CudaServeRuntime::make_backend() {
   };
   backend.free_vram = [this]() -> serve::VramInfo {
     std::lock_guard rlk(render_mu_);
-    if (eng_ == nullptr) {
-      vram_resident_.store(false, std::memory_order_release);
-      return query_vram_info(cfg_.device);
-    }
-    if (tela_free_vram(eng_)) throw std::runtime_error(tela_error(eng_));
-    vram_resident_.store(false, std::memory_order_release);
+    park_engine_locked();
     return query_vram_info(cfg_.device);
   };
   backend.cancel_hook = [this] { cancel_active_engine(); };
   backend.render = [this](const RenderSpec& job, const serve::RenderContext& ctx) {
     return execute_render(job, ctx);
   };
-  backend.decode_family_caps = [](std::string_view raw_family)
-      -> serve::RenderBackend::DecodeFamilyCaps {
-    const std::string low = ascii_lower(parse::trim(raw_family));
-    if (low == "h3" || low == "tela_av_latent_v1") {
-      return {true, "h3", 64, 24.0, {}};
-    }
-    if (low == "magi2") {
-      return {true, "magi2", 256, 25.0, {12.5, 25.0}};
-    }
-    return {};
-  };
   backend.decode_latents =
       [this](const engine::DecodeBuild& req,
              const serve::RenderContext& ctx) -> engine::DecodeSummary {
     const fetch::ScopedOffline no_remote_fetch;
-    const std::string fam_name = peek_decode_family(req.inputs);
-    const engine::Family* fam = find_family_by_name(fam_name);
+    const engine::DecodeProbe probe =
+        engine::probe_decode_segments(req.inputs, engine::families(), true, false);
 
     engine::DecodeBuild local_req;
     local_req.inputs = req.inputs;
     local_req.output = req.output;
     local_req.video_encode = req.video_encode;
     local_req.options =
-        build_decode_startup_options(cfg_.engine_options, models_dir_, cfg_.device, fam, fam_name);
+        build_decode_startup_options(cfg_.engine_options, models_dir_, cfg_.device, probe.family);
     local_req.options.insert(local_req.options.end(), req.options.begin(), req.options.end());
+    local_req.cancel = &decode_cancel_;
+
+    const std::string output_ext = ascii_lower(parse::utf8_from_path(local_req.output.extension()));
+    const bool is_gpu_decode = (output_ext != ".safetensors");
 
     std::lock_guard rlk(render_mu_);
     if (ctx.check_cancelled()) throw std::runtime_error("cancelled");
+    if (is_gpu_decode && eng_ != nullptr && vram_resident_.load(std::memory_order_acquire)) {
+      park_engine_locked();
+      if (ctx.model_parked != nullptr) {
+        ctx.model_parked->store(true, std::memory_order_release);
+      }
+    }
+    {
+      std::lock_guard clk(cancel_mu_);
+      decode_active_ = true;
+      decode_cancel_.store(false, std::memory_order_release);
+    }
+    const ScopeGuard clear_decode_cancel([&] {
+      std::lock_guard clk(cancel_mu_);
+      decode_active_ = false;
+      decode_cancel_.store(false, std::memory_order_release);
+    });
+    if (ctx.check_cancelled()) {
+      decode_cancel_.store(true, std::memory_order_release);
+      throw std::runtime_error("cancelled");
+    }
     try {
       return engine::decode_latents(local_req);
     } catch (const parse::ValidationError& e) {

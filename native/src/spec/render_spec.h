@@ -159,7 +159,8 @@ struct MediaResolver {
   std::string resolve_prompt(std::string_view param, std::string_view value, bool strict_at_reject = false) const;
   std::string resolve_media(std::string_view param, std::string_view value, std::string_view fallback_ext = ".png") const;
   std::string materialize_upload(std::string_view param, std::string_view bytes, std::string_view filename,
-                                 std::string_view content_type, std::string_view fallback_ext = ".png") const;
+                                 std::string_view content_type, std::string_view fallback_ext = ".png",
+                                 bool force_ext = false) const;
 };
 
 struct ServeOptionConfig {
@@ -200,6 +201,8 @@ struct AudioSpec {
 };
 
 bool is_audio_mode_word(std::string_view value);
+int parse_decode_overlap_value(std::string_view key, std::string_view value);
+engine::DecodeLatentInput parse_decode_input(std::string_view raw, std::size_t index, bool& has_explicit_overlap);
 AudioSpec parse_audio_entry(std::string_view raw);
 inline void apply_bare_audio_default(std::vector<std::string>& options, bool has_bare_audio_flag,
                                      const engine::ModelSpec* spec) {

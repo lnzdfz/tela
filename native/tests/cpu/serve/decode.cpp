@@ -3,6 +3,7 @@
 #include "core/base64.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "engine/pipeline_types.h"
 #include "serve/http.h"
 
 #include <nlohmann/json.hpp>
@@ -17,11 +18,48 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
+
+namespace tela::engine {
+
+std::span<const Family> families() {
+    static const std::array<Family, 3> k_test_families = {{
+        Family{
+            .name = "h3",
+            .decode_spec =
+                DecodeSpec{
+                    .supported = true,
+                    .max_segments = 64,
+                    .default_fps = 24.0,
+                    .legacy_format = "tela_av_latent_v1",
+                    .quant_part = "vae-video-dec",
+                },
+        },
+        Family{
+            .name = "magi2",
+            .decode_spec =
+                DecodeSpec{
+                    .supported = true,
+                    .max_segments = 256,
+                    .default_fps = 25.0,
+                    .allowed_fps = {12.5, 25.0, 0.0, 0.0},
+                    .allowed_fps_count = 2,
+                },
+        },
+        Family{
+            .name = "seedvr2",
+            .decode_spec = DecodeSpec{.supported = false},
+        },
+    }};
+    return k_test_families;
+}
+
+}  // namespace tela::engine
 
 namespace {
 
@@ -33,7 +71,6 @@ using tela::serve_test::ClientResponse;
 using tela::serve_test::Header;
 using tela::serve_test::MultipartPart;
 using tela::serve_test::OwnedSocket;
-using tela::serve_test::SseClient;
 
 void write_bytes_file(const fs::path& path, std::string_view data) {
     std::FILE* fp = tela::os::open_file_write(path);
@@ -62,6 +99,14 @@ std::string make_safetensors_bytes(const nlohmann::json& metadata = nlohmann::js
     out += hdr_str;
     out.append(payload.data(), payload.size());
     return out;
+}
+
+std::string make_padded_safetensors_bytes(const nlohmann::json& metadata, std::size_t target_bytes) {
+    std::string base = make_safetensors_bytes(metadata);
+    if (base.size() < target_bytes) {
+        base.resize(target_bytes, '\0');
+    }
+    return base;
 }
 
 std::string to_data_uri(std::string_view mime, std::string_view bytes) {
@@ -116,6 +161,7 @@ void test_decode_validation_matrix_and_no_path_leak() {
     const std::string h3 = make_safetensors_bytes({{"family", "h3"}, {"format", "tela_av_latent_v1"}});
     const std::string h3_legacy = make_safetensors_bytes({{"format", "tela_av_latent_v1"}});
     const std::string magi2 = make_safetensors_bytes({{"family", "magi2"}});
+    const std::string seedvr2 = make_safetensors_bytes({{"family", "seedvr2"}});
     const std::string unknown_fam = make_safetensors_bytes({{"family", "foobar"}});
     const std::string no_meta = make_safetensors_bytes({});
     const std::string h3_uri = to_data_uri("application/x-safetensors", h3);
@@ -131,31 +177,23 @@ void test_decode_validation_matrix_and_no_path_leak() {
     engine::DecodeBuild last_build;
     serve::RenderBackend backend;
     backend.default_video_encode = {21, "yuv444p", "libx264", "slow"};
-    backend.decode_family_caps = [](std::string_view raw) -> serve::RenderBackend::DecodeFamilyCaps {
-        if (raw == "h3" || raw == "tela_av_latent_v1") {
-            return {true, "h3", 64, 24.0, {}};
-        }
-        if (raw == "magi2") {
-            return {true, "magi2", 256, 25.0, {12.5, 25.0}};
-        }
-        return {};
-    };
     backend.decode_latents = [&](const engine::DecodeBuild& b, const serve::RenderContext&) {
         ++seen_calls;
         last_build = b;
         write_bytes_file(b.output, "DECODED_BYTES");
-        engine::DecodeSummary ds{};
-        ds.family = "h3";
-        ds.segments = static_cast<int>(b.inputs.size());
-        ds.overlap_frames.push_back(5);
-        ds.frames = 49;
-        ds.width = 640;
-        ds.height = 360;
-        ds.has_audio = true;
-        ds.latent_only = (b.output.extension() == ".safetensors");
-        ds.decode_ms = 12.5;
-        ds.elapsed_ms = 15.0;
-        return ds;
+        engine::DecodeSummary summary{};
+        summary.family = "h3";
+        summary.segments = static_cast<int>(b.inputs.size());
+        summary.overlap_frames.push_back(5);
+        summary.frames = 49;
+        summary.width = 640;
+        summary.height = 360;
+        summary.fps = 24.0;
+        summary.has_audio = true;
+        summary.latent_only = (b.output.extension() == ".safetensors");
+        summary.decode_ms = 12.5;
+        summary.elapsed_ms = 15.0;
+        return summary;
     };
 
     serve::ServerOptions cfg;
@@ -172,12 +210,20 @@ void test_decode_validation_matrix_and_no_path_leak() {
     const std::array<Header, 2> hdrs = {auth, ct_json};
     const std::string work_str = tela::parse::utf8_from_path(work.dir);
 
-    auto expect_400_no_leak = [&](const std::string& body, std::string_view label) {
+    auto expect_400_no_leak = [&](const std::string& body, std::string_view label,
+                                  std::string_view expected_code = "") {
         const ClientResponse r =
             tela::serve_test::request(port, "POST", "/v1/videos/decode", hdrs, body);
-        require(r.status == 400, std::string(label) + " expected 400, got " + std::to_string(r.status));
+        require(r.status == 400, std::string(label) + " expected 400, got " + std::to_string(r.status) +
+                                     ": " + r.body);
         require(r.body.find(work_str) == std::string::npos,
                 std::string(label) + " must not leak server work_dir path");
+        if (!expected_code.empty()) {
+            const nlohmann::json err = nlohmann::json::parse(r.body);
+            require(err["error"]["code"] == expected_code,
+                    std::string(label) + " expected error.code=" + std::string(expected_code) +
+                        ", got " + err.dump());
+        }
     };
 
     // Route basics & auth & 413
@@ -209,19 +255,69 @@ void test_decode_validation_matrix_and_no_path_leak() {
         require(head.starts_with("HTTP/1.1 413 "), "oversized body -> 413");
     }
 
+    // Removed aliases must be rejected with 400 unknown_parameter
+    expect_400_no_leak(nlohmann::json{{"latents", {h3_uri}}}.dump(), "alias latents",
+                       "unknown_parameter");
+    expect_400_no_leak(nlohmann::json{{"latent", h3_uri}}.dump(), "alias latent",
+                       "unknown_parameter");
+    expect_400_no_leak(nlohmann::json{{"segment", h3_uri}}.dump(), "alias segment",
+                       "unknown_parameter");
+    expect_400_no_leak(nlohmann::json{{"segments", {h3_uri}}, {"format", "mp4"}}.dump(),
+                       "alias format", "unknown_parameter");
+    expect_400_no_leak(nlohmann::json{{"segments", {magi2_uri}}, {"options", {"fps=12.5"}}}.dump(),
+                       "alias options", "unknown_parameter");
+    expect_400_no_leak(
+        nlohmann::json{{"segments", {{{"data", h3_uri}, {"filename", "s1.safetensors"}}}}}.dump(),
+        "segment object filename rejected", "unknown_parameter");
+    for (const char* mp_alias : {"latents", "latents[]", "latent", "segment", "format", "options",
+                                 "options[]"}) {
+        const std::array<MultipartPart, 2> mp_parts = {{
+            {"segments", "s1.safetensors", "application/x-safetensors", h3},
+            {mp_alias, "", "", "val"},
+        }};
+        const auto [ct, body] = tela::serve_test::build_multipart(mp_parts);
+        const std::array<Header, 2> mp_hdrs = {auth, Header{"Content-Type", ct}};
+        const ClientResponse r =
+            tela::serve_test::request(port, "POST", "/v1/videos/decode", mp_hdrs, body);
+        require(r.status == 400, std::string("multipart alias ") + mp_alias + " -> 400");
+        require(nlohmann::json::parse(r.body)["error"]["code"] == "unknown_parameter",
+                std::string("multipart alias ") + mp_alias + " -> unknown_parameter");
+    }
+
+    // Duplicate canonical parameters rejected in multipart
+    {
+        const std::array<MultipartPart, 3> dup_cases[] = {
+            {{{"segments", "s1.safetensors", "application/x-safetensors", h3},
+              {"output_format", "", "", "mp4"},
+              {"output_format", "", "", "mov"}}},
+            {{{"segments", "s1.safetensors", "application/x-safetensors", h3},
+              {"overlap", "", "", "auto"},
+              {"overlap", "", "", "5"}}},
+            {{{"segments", "s1.safetensors", "application/x-safetensors", h3},
+              {"overlaps", "", "", "[null]"},
+              {"overlaps", "", "", "[null]"}}},
+            {{{"segments", "s1.safetensors", "application/x-safetensors", magi2},
+              {"fps", "", "", "25"},
+              {"fps", "", "", "12.5"}}},
+        };
+        for (const auto& parts : dup_cases) {
+            const auto [ct, body] = tela::serve_test::build_multipart(parts);
+            const std::array<Header, 2> mp_hdrs = {auth, Header{"Content-Type", ct}};
+            const ClientResponse r =
+                tela::serve_test::request(port, "POST", "/v1/videos/decode", mp_hdrs, body);
+            require(r.status == 400, "duplicate multipart param -> 400");
+        }
+    }
+
     // Bad input shapes
     expect_400_no_leak(R"({})", "missing segments");
     expect_400_no_leak(R"({"segments":[]})", "empty segments");
     expect_400_no_leak(R"({"segments":"not-an-array"})", "segments not array");
-    expect_400_no_leak(nlohmann::json{{"segments", {h3_uri}}, {"latents", {h3_uri}}}.dump(),
-                       "both segments and latents");
-    expect_400_no_leak(nlohmann::json{{"segments", {h3_uri}}, {"output_format", "mp4"}, {"format", "mp4"}}.dump(),
-                       "both output_format and format");
     expect_400_no_leak(nlohmann::json{{"segments", {h3_uri}}, {"unknown_key", 1}}.dump(),
-                       "unknown top-level key");
+                       "unknown top-level key", "unknown_parameter");
     expect_400_no_leak(
         nlohmann::json{{"segments", {{{"data", h3_uri}, {"bogus", 1}}}}}.dump(),
-        "unknown segment object field");
+        "unknown segment object field", "unknown_parameter");
     expect_400_no_leak(nlohmann::json{{"segments", {""}}}.dump(), "empty segment string");
     expect_400_no_leak(nlohmann::json{{"segments", {"data:application/x-safetensors,abc"}}}.dump(),
                        "non-base64 data URI");
@@ -246,7 +342,10 @@ void test_decode_validation_matrix_and_no_path_leak() {
         "missing family metadata");
     expect_400_no_leak(
         nlohmann::json{{"segments", {to_data_uri("application/x-safetensors", unknown_fam)}}}.dump(),
-        "unsupported family");
+        "unknown family");
+    expect_400_no_leak(
+        nlohmann::json{{"segments", {to_data_uri("application/x-safetensors", seedvr2)}}}.dump(),
+        "unsupported known family");
     expect_400_no_leak(
         nlohmann::json{{"segments", {h3_uri, magi2_uri}}}.dump(), "mixed h3 and magi2");
 
@@ -289,7 +388,7 @@ void test_decode_validation_matrix_and_no_path_leak() {
         nlohmann::json{{"segments", {h3_uri, h3_uri}}, {"overlap", "bogus"}}.dump(),
         "overlap non-numeric string");
 
-    // Output format & video_encode & fps & options allowlist
+    // Output format & video_encode & fps
     expect_400_no_leak(nlohmann::json{{"segments", {h3_uri}}, {"output_format", "gif"}}.dump(),
                        "unsupported output_format");
     expect_400_no_leak(nlohmann::json{{"segments", {h3_uri}}, {"output_format", "webm"}}.dump(),
@@ -305,28 +404,33 @@ void test_decode_validation_matrix_and_no_path_leak() {
                        "fps=30 rejected on magi2");
     expect_400_no_leak(nlohmann::json{{"segments", {magi2_uri}}, {"fps", 0}}.dump(), "fps=0");
     expect_400_no_leak(nlohmann::json{{"segments", {magi2_uri}}, {"fps", true}}.dump(), "fps bool");
-    expect_400_no_leak(
-        nlohmann::json{{"segments", {magi2_uri}}, {"fps", 25}, {"options", {"fps=12.5"}}}.dump(),
-        "duplicate fps across field and options");
-    for (const char* denied : {"models=/tmp", "spill-dir=/tmp", "device=0", "vram-budget=8",
-                               "ram-budget=16", "quant=vae-video-dec=int8", "audio-vae=/a",
-                               "turbo-vae=/t", "video-vae-decode=/v", "image-vae=/i",
-                               "audio-latent-stats=/s"}) {
-        expect_400_no_leak(
-            nlohmann::json{{"segments", {h3_uri}}, {"options", {denied}}}.dump(), denied);
-    }
+
+    // Duplicate JSON keys rejected by duplicate guards (manual raw JSON string)
+    expect_400_no_leak(R"({"segments":[)" + nlohmann::json(h3_uri).dump() +
+                           R"(],"output_format":"mp4","output_format":"mov"})",
+                       "duplicate JSON output_format");
+    expect_400_no_leak(R"({"segments":[)" + nlohmann::json(h3_uri).dump() +
+                           R"(],"overlap":"auto","overlap":5})",
+                       "duplicate JSON overlap");
+    expect_400_no_leak(R"({"segments":[)" + nlohmann::json(magi2_uri).dump() +
+                           R"(],"fps":25,"fps":12.5})",
+                       "duplicate JSON fps");
+    expect_400_no_leak(R"({"segments":[)" + nlohmann::json(h3_uri).dump() +
+                           R"(,{"data":)" + nlohmann::json(h3_uri).dump() +
+                           R"(,"overlap":5,"overlap":22}]})",
+                       "duplicate JSON overlap inside segment object");
 
     // No temp .safetensors files leaked after all rejected requests
     require(count_files_with_ext(work.dir, ".safetensors") == 0,
             "rejected requests must not leave temp .safetensors files");
     require(seen_calls == 0, "no rejected request may reach decode_latents callback");
 
-    // Valid JSON request with legacy format-only H3, overlap fallback, and server video_encode inheritance + partial override
+    // Valid canonical JSON request with legacy format-only H3, overlap fallback, and video_encode inheritance
     {
         const ClientResponse ok = tela::serve_test::request(
             port, "POST", "/v1/videos/decode", hdrs,
             nlohmann::json{
-                {"latents",
+                {"segments",
                  {h3_uri, h3_octet, {{"data", h3_uri}, {"overlap", "auto"}}}},
                 {"overlap", 22},
                 {"overlaps", {nullptr, nullptr, nullptr}},
@@ -346,7 +450,7 @@ void test_decode_validation_matrix_and_no_path_leak() {
                     done["frames"] == 49 && done["seconds"] == "2" &&
                     done["width"] == 640 && done["height"] == 360 &&
                     done["tela"]["decode_ms"] == 12.5,
-                "decode meta_json fields merged into job response");
+                "decode meta_json fields merged into job response, got: " + done.dump());
         require(last_build.inputs.size() == 3, "3 inputs forwarded");
         require(last_build.inputs[0].overlap_frames == -1, "seg 0 overlap stays auto/-1");
         require(last_build.inputs[1].overlap_frames == 22, "seg 1 inherits global overlap=22");
@@ -362,14 +466,15 @@ void test_decode_validation_matrix_and_no_path_leak() {
                 "per-request crf overrides while unset fields inherit server defaults");
         require(count_files_with_ext(work.dir, ".safetensors") == 0,
                 "uploaded temp .safetensors deleted after job completion");
+        require(server.jobs().stats().temp_bytes == 0, "temp_bytes returns to 0 after completion");
     }
 
-    // Valid MAGI-2 with options: ["fps=12.5"]
+    // Valid MAGI-2 with canonical top-level fps field
     {
         const ClientResponse ok = tela::serve_test::request(
             port, "POST", "/v1/videos/decode", hdrs,
-            nlohmann::json{{"segments", {magi2_uri}}, {"options", {"fps=12.5"}}}.dump());
-        require(ok.status == 202, "magi2 fps=12.5 via options -> 202");
+            nlohmann::json{{"segments", {magi2_uri}}, {"fps", 12.5}}.dump());
+        require(ok.status == 202, "magi2 top-level fps=12.5 -> 202");
         const std::string vid = nlohmann::json::parse(ok.body)["id"].get<std::string>();
         const nlohmann::json done = wait_terminal_job(port, vid, std::span<const Header>(&auth, 1));
         require(done["status"] == "completed", "magi2 decode completed");
@@ -377,7 +482,7 @@ void test_decode_validation_matrix_and_no_path_leak() {
                 "fps=12.5 forwarded in options");
     }
 
-    // Multipart upload saves with .safetensors extension + accepts aliases
+    // Multipart upload forces .safetensors extension even when filename is s1.bin
     {
         const std::array<MultipartPart, 3> parts = {{
             {"segments[]", "s1.bin", "application/octet-stream", h3},
@@ -408,10 +513,10 @@ void test_decode_validation_matrix_and_no_path_leak() {
         lp_backend.decode_latents = [&](const engine::DecodeBuild& b, const serve::RenderContext&) {
             lp_build = b;
             write_bytes_file(b.output, "LP_OK");
-            engine::DecodeSummary ds{};
-            ds.family = "h3";
-            ds.segments = static_cast<int>(b.inputs.size());
-            return ds;
+            engine::DecodeSummary summary{};
+            summary.family = "h3";
+            summary.segments = static_cast<int>(b.inputs.size());
+            return summary;
         };
         serve::ServerOptions lp_cfg;
         lp_cfg.allow_local_paths = true;
@@ -442,6 +547,11 @@ void test_decode_validation_matrix_and_no_path_leak() {
                     nlohmann::json{{"segments", {tela::parse::utf8_from_path(local_src.dir / "nope.safetensors")}}}.dump())
                     .status == 400,
                 "missing local path rejected");
+        require(tela::serve_test::request(
+                    lp_port, "POST", "/v1/videos/decode", jhdr,
+                    nlohmann::json{{"segments", {p1, {{"data", p2}, {"overlap", 22}}}}}.dump())
+                    .status == 400,
+                "duplicate overlap across :overlap= modifier and segment object rejected");
 
         const ClientResponse ok = tela::serve_test::request(
             lp_port, "POST", "/v1/videos/decode", jhdr,
@@ -456,6 +566,168 @@ void test_decode_validation_matrix_and_no_path_leak() {
     }
 }
 
+void test_large_json_cap_honors_max_body_mb() {
+    check::ScratchDir work("serve_decode_large_json_work");
+    const std::string large_h3 =
+        make_padded_safetensors_bytes({{"family", "h3"}, {"format", "tela_av_latent_v1"}},
+                                      std::size_t{13} << 20);
+    const std::string large_uri = to_data_uri("application/x-safetensors", large_h3);
+    const std::string payload =
+        nlohmann::json{{"segments", {large_uri}}, {"output_format", "safetensors"}}.dump();
+    require(payload.size() > (std::size_t{16} << 20),
+            "test JSON payload must exceed default 16 MiB parser cap");
+
+    serve::RenderBackend backend;
+    backend.decode_latents = [](const engine::DecodeBuild& b, const serve::RenderContext&) {
+        write_bytes_file(b.output, "BIG_JSON_OK");
+        engine::DecodeSummary summary{};
+        summary.family = "h3";
+        summary.segments = 1;
+        summary.latent_only = true;
+        return summary;
+    };
+
+    serve::ServerOptions cfg;
+    cfg.work_dir = work.dir;
+    cfg.max_body_mb = 24;
+    serve::Server server(std::move(backend), cfg);
+    server.start();
+    const int port = server.port();
+    const Header ct_json{"Content-Type", "application/json"};
+    const std::array<Header, 1> hdrs = {ct_json};
+
+    const ClientResponse r =
+        tela::serve_test::request(port, "POST", "/v1/videos/decode", hdrs, payload);
+    require(r.status == 202,
+            "JSON decode body >16 MiB within max_body_mb must return 202, got " +
+                std::to_string(r.status) + ": " + r.body);
+    const std::string vid = nlohmann::json::parse(r.body)["id"].get<std::string>();
+    require(wait_terminal_job(port, vid)["status"] == "completed",
+            "large JSON decode job completed");
+    require(count_files_with_ext(work.dir, ".safetensors") == 1 &&
+                fs::exists(work.dir / (vid + ".safetensors")),
+            "only the completed output .safetensors should remain after temp upload cleanup");
+    require(server.jobs().stats().temp_bytes == 0, "temp_bytes is 0 after large job");
+    server.stop();
+}
+
+void test_summary_fps_and_queued_metadata_and_model_parked() {
+    check::ScratchDir work("serve_decode_meta_work");
+    const std::string magi2 = make_safetensors_bytes({{"family", "magi2"}});
+    const std::string magi2_uri = to_data_uri("application/x-safetensors", magi2);
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool hold = true;
+    bool entered = false;
+    bool next_parks_model = false;
+    double next_summary_fps = 12.5;
+    int next_summary_frames = 25;
+    bool saw_non_null_cancel = false;
+    bool saw_non_null_parked_ptr = false;
+
+    serve::RenderBackend backend;
+    backend.decode_latents = [&](const engine::DecodeBuild& b, const serve::RenderContext& ctx) {
+        saw_non_null_parked_ptr = (ctx.model_parked != nullptr);
+        saw_non_null_cancel = (ctx.cancel != nullptr);
+        {
+            std::unique_lock lk(mu);
+            if (hold) {
+                entered = true;
+                cv.notify_all();
+                cv.wait(lk, [&] { return !hold || ctx.check_cancelled(); });
+            }
+        }
+        if (next_parks_model && ctx.model_parked != nullptr) {
+            ctx.model_parked->store(true, std::memory_order_release);
+        }
+        write_bytes_file(b.output, "META_OK");
+        engine::DecodeSummary summary{};
+        summary.family = "magi2";
+        summary.segments = 1;
+        summary.frames = next_summary_frames;
+        summary.width = 512;
+        summary.height = 512;
+        summary.fps = next_summary_fps;
+        summary.latent_only = (b.output.extension() == ".safetensors");
+        return summary;
+    };
+
+    serve::ServerOptions cfg;
+    cfg.work_dir = work.dir;
+    cfg.initially_ready = true;
+    serve::Server server(std::move(backend), cfg);
+    server.start();
+    const int port = server.port();
+    const Header ct_json{"Content-Type", "application/json"};
+    const std::array<Header, 1> hdrs = {ct_json};
+
+    // 1. Queued/in-progress decode omits bogus size/seconds; no HTTP fps override, summary.fps=12.5 drives seconds
+    const ClientResponse r1 = tela::serve_test::request(
+        port, "POST", "/v1/videos/decode", hdrs,
+        nlohmann::json{{"segments", {magi2_uri}}, {"output_format", "safetensors"}}.dump());
+    require(r1.status == 202, "magi2 queued -> 202");
+    const nlohmann::json queued_json = nlohmann::json::parse(r1.body);
+    require(!queued_json.contains("size") && !queued_json.contains("seconds"),
+            "queued decode JSON must omit bogus default size/seconds, got: " + queued_json.dump());
+    const std::string vid1 = queued_json["id"].get<std::string>();
+
+    {
+        std::unique_lock lk(mu);
+        require(cv.wait_for(lk, std::chrono::seconds(5), [&] { return entered; }),
+                "decode did not enter worker");
+    }
+    const ClientResponse in_prog_res =
+        tela::serve_test::request(port, "GET", "/v1/videos/" + vid1);
+    require(in_prog_res.status == 200, "GET in-progress decode -> 200");
+    const nlohmann::json in_prog_json = nlohmann::json::parse(in_prog_res.body);
+    require(in_prog_json["status"] == "in_progress" &&
+                !in_prog_json.contains("size") && !in_prog_json.contains("seconds"),
+            "in_progress decode JSON must omit bogus default size/seconds, got: " +
+                in_prog_json.dump());
+
+    {
+        std::lock_guard lk(mu);
+        hold = false;
+    }
+    cv.notify_all();
+    const nlohmann::json done1 = wait_terminal_job(port, vid1);
+    require(done1["status"] == "completed", "magi2 decode 1 completed");
+    require(done1["size"] == "512x512" && done1["seconds"] == "2",
+            "summary.fps=12.5 with 25 frames must produce seconds=\"2\" even without HTTP fps "
+            "override, got: " +
+                done1.dump());
+    require(saw_non_null_parked_ptr && saw_non_null_cancel,
+            "RenderContext must provide non-null model_parked and cancel pointers");
+
+    // 2. CPU-only decode that does not park leaves ModelPhase::ready
+    require(server.model_phase() == serve::ModelPhase::ready,
+            "CPU decode without parking must keep ModelPhase::ready");
+    const nlohmann::json h_ready =
+        nlohmann::json::parse(tela::serve_test::request(port, "GET", "/health").body);
+    require(h_ready["vram_loaded"].get<bool>(), "/health reports vram_loaded=true while ready");
+
+    // 3. GPU decode that sets *ctx.model_parked=true transitions ModelPhase::ready -> parked
+    next_parks_model = true;
+    next_summary_fps = 25.0;
+    next_summary_frames = 25;
+    const ClientResponse r2 = tela::serve_test::request(
+        port, "POST", "/v1/videos/decode", hdrs,
+        nlohmann::json{{"segments", {magi2_uri}}, {"output_format", "mp4"}}.dump());
+    require(r2.status == 202, "gpu decode queued -> 202");
+    const nlohmann::json done2 = wait_terminal_job(port, nlohmann::json::parse(r2.body)["id"]);
+    require(done2["status"] == "completed" && done2["seconds"] == "1",
+            "summary.fps=25 with 25 frames must produce seconds=\"1\", got: " + done2.dump());
+    require(server.model_phase() == serve::ModelPhase::parked,
+            "decode that parks engine must transition ModelPhase to parked");
+    const nlohmann::json h_parked =
+        nlohmann::json::parse(tela::serve_test::request(port, "GET", "/health").body);
+    require(!h_parked["vram_loaded"].get<bool>(),
+            "/health must report vram_loaded=false after decode parks engine");
+
+    server.stop();
+}
+
 void test_output_formats_mime_variant_remix_and_phase_preservation() {
     check::ScratchDir work("serve_decode_fmt_work");
     const std::string h3 = make_safetensors_bytes({{"family", "h3"}, {"format", "tela_av_latent_v1"}});
@@ -464,18 +736,17 @@ void test_output_formats_mime_variant_remix_and_phase_preservation() {
     serve::RenderBackend backend;
     backend.decode_latents = [](const engine::DecodeBuild& b, const serve::RenderContext&) {
         if (b.output.extension() == ".webp") {
-            // Simulate empty artifact check
             return engine::DecodeSummary{};
         }
         if (b.inputs.size() == 2) {
             throw tela::parse::ValidationError("overlap mismatch in test", "overlap");
         }
         write_bytes_file(b.output, "ART:" + b.output.extension().string());
-        engine::DecodeSummary ds{};
-        ds.family = "h3";
-        ds.segments = 1;
-        ds.latent_only = (b.output.extension() == ".safetensors");
-        return ds;
+        engine::DecodeSummary summary{};
+        summary.family = "h3";
+        summary.segments = 1;
+        summary.latent_only = (b.output.extension() == ".safetensors");
+        return summary;
     };
 
     serve::ServerOptions cfg;
@@ -604,6 +875,7 @@ void test_decode_cancel_serialization_and_work_cap() {
     bool dec_entered = false;
     std::atomic<int> in_worker{0};
     std::atomic<int> max_in_worker{0};
+    std::atomic<int> cancel_hook_calls{0};
 
     auto track = [&] {
         const int cur = in_worker.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -613,7 +885,10 @@ void test_decode_cancel_serialization_and_work_cap() {
     };
 
     serve::RenderBackend backend;
-    backend.cancel_hook = [&] { cv.notify_all(); };
+    backend.cancel_hook = [&] {
+        cancel_hook_calls.fetch_add(1, std::memory_order_acq_rel);
+        cv.notify_all();
+    };
     backend.decode_latents = [&](const engine::DecodeBuild& b, const serve::RenderContext& ctx) {
         track();
         struct Leave {
@@ -634,11 +909,11 @@ void test_decode_cancel_serialization_and_work_cap() {
         }
         if (ctx.check_cancelled()) throw std::runtime_error("cancelled");
         write_bytes_file(b.output, std::string(16u, 'S'));
-        engine::DecodeSummary ds{};
-        ds.family = "h3";
-        ds.segments = 1;
-        ds.latent_only = true;
-        return ds;
+        engine::DecodeSummary summary{};
+        summary.family = "h3";
+        summary.segments = 1;
+        summary.latent_only = true;
+        return summary;
     };
     backend.render_video = [&](const serve::VideoRenderRequest& req, const serve::RenderContext&) {
         track();
@@ -654,13 +929,14 @@ void test_decode_cancel_serialization_and_work_cap() {
     serve::ServerOptions cfg;
     cfg.work_dir = work.dir;
     cfg.max_work_mb = 1;
+    cfg.max_body_mb = 4;
     serve::Server server(std::move(backend), cfg);
     server.start();
     const int port = server.port();
     const Header ct_json{"Content-Type", "application/json"};
     const std::array<Header, 1> hdrs = {ct_json};
 
-    // Cancel active decode via DELETE
+    // Cancel active decode via DELETE and verify cancel_hook fired
     const ClientResponse c1 = tela::serve_test::request(
         port, "POST", "/v1/videos/decode", hdrs,
         nlohmann::json{{"segments", {h3_uri}}, {"output_format", "safetensors"}}.dump());
@@ -671,15 +947,17 @@ void test_decode_cancel_serialization_and_work_cap() {
         require(cv.wait_for(lk, std::chrono::seconds(5), [&] { return dec_entered; }),
                 "decode did not enter");
     }
+    require(server.jobs().stats().temp_bytes > 0, "active decode tracks uploaded temp_bytes");
     const ClientResponse del =
         tela::serve_test::request(port, "DELETE", "/v1/videos/" + cancel_id);
     require(del.status == 200, "DELETE active decode -> 200");
+    require(cancel_hook_calls.load(std::memory_order_acquire) > 0,
+            "DELETE active decode must invoke cancel_hook");
     {
         std::lock_guard lk(mu);
         hold_dec = false;
     }
     cv.notify_all();
-    // Wait until worker finishes unwinding cancelled job
     for (int i = 0; i < 200 && server.jobs().stats().in_progress > 0; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
@@ -690,6 +968,7 @@ void test_decode_cancel_serialization_and_work_cap() {
             "cancelled decode must unlink partial output");
     require(count_files_with_ext(work.dir, ".safetensors") == 0,
             "cancelled decode must clean temp uploads");
+    require(server.jobs().stats().temp_bytes == 0, "cancelled decode clears temp_bytes");
 
     // Concurrent decode + render must serialize (max_in_worker == 1)
     const ClientResponse d1 = tela::serve_test::request(
@@ -710,15 +989,106 @@ void test_decode_cancel_serialization_and_work_cap() {
     require(max_in_worker.load() == 1, "decode and render must never execute concurrently");
     server.stop();
 
+    // max_work_mb = 1 rejects oversized incoming upload temp_files and bounds queued temp_bytes
+    {
+        check::ScratchDir q_work("serve_decode_quota_work");
+        std::mutex q_mu;
+        std::condition_variable q_cv;
+        bool q_hold = true;
+        bool q_entered = false;
+        const std::string seg_600k =
+            make_padded_safetensors_bytes({{"family", "h3"}, {"format", "tela_av_latent_v1"}},
+                                          std::size_t{600} << 10);
+        const std::string seg_600k_uri = to_data_uri("application/x-safetensors", seg_600k);
+        const std::string seg_1100k =
+            make_padded_safetensors_bytes({{"family", "h3"}, {"format", "tela_av_latent_v1"}},
+                                          std::size_t{1100} << 10);
+        const std::string seg_1100k_uri = to_data_uri("application/x-safetensors", seg_1100k);
+
+        serve::RenderBackend q_backend;
+        q_backend.decode_latents = [&](const engine::DecodeBuild& b,
+                                       const serve::RenderContext& ctx) {
+            {
+                std::unique_lock lk(q_mu);
+                if (q_hold) {
+                    q_entered = true;
+                    q_cv.notify_all();
+                    q_cv.wait(lk, [&] { return !q_hold || ctx.check_cancelled(); });
+                }
+            }
+            write_bytes_file(b.output, std::string(16u, 'Q'));
+            engine::DecodeSummary summary{};
+            summary.family = "h3";
+            summary.segments = 1;
+            summary.latent_only = true;
+            return summary;
+        };
+        serve::ServerOptions q_cfg;
+        q_cfg.work_dir = q_work.dir;
+        q_cfg.max_work_mb = 1;
+        q_cfg.max_body_mb = 4;
+        serve::Server q_server(std::move(q_backend), q_cfg);
+        q_server.start();
+        const int q_port = q_server.port();
+
+        // Single upload > max_work_mb rejected with 503 and temp file cleaned
+        const ClientResponse over = tela::serve_test::request(
+            q_port, "POST", "/v1/videos/decode", hdrs,
+            nlohmann::json{{"segments", {seg_1100k_uri}}, {"output_format", "safetensors"}}.dump());
+        require(over.status == 503,
+                "single upload exceeding max_work_mb must return 503, got " +
+                    std::to_string(over.status));
+        require(count_files_with_ext(q_work.dir, ".safetensors") == 0,
+                "rejected >max_work_mb upload must clean temp file");
+        require(q_server.jobs().stats().temp_bytes == 0, "temp_bytes stays 0 after 503 rejection");
+
+        // Hold one 600 KiB upload active; a second 600 KiB upload exceeds 1 MiB combined -> 503
+        const ClientResponse first = tela::serve_test::request(
+            q_port, "POST", "/v1/videos/decode", hdrs,
+            nlohmann::json{{"segments", {seg_600k_uri}}, {"output_format", "safetensors"}}.dump());
+        require(first.status == 202, "first 600 KiB upload admitted under 1 MiB cap");
+        const std::string first_id = nlohmann::json::parse(first.body)["id"].get<std::string>();
+        {
+            std::unique_lock lk(q_mu);
+            require(q_cv.wait_for(lk, std::chrono::seconds(5), [&] { return q_entered; }),
+                    "first 600 KiB job did not enter worker");
+        }
+        require(q_server.jobs().stats().temp_bytes == (std::size_t{600} << 10),
+                "temp_bytes tracks exact 600 KiB active upload");
+        const ClientResponse second = tela::serve_test::request(
+            q_port, "POST", "/v1/videos/decode", hdrs,
+            nlohmann::json{{"segments", {seg_600k_uri}}, {"output_format", "safetensors"}}.dump());
+        require(second.status == 503,
+                "combined 1200 KiB queued uploads exceeding 1 MiB cap must return 503, got " +
+                    std::to_string(second.status));
+        require(q_server.jobs().stats().temp_bytes == (std::size_t{600} << 10),
+                "rejected second upload does not leak temp_bytes");
+        require(count_files_with_ext(q_work.dir, ".safetensors") == 1,
+                "only first upload temp file remains after second 503");
+
+        {
+            std::lock_guard lk(q_mu);
+            q_hold = false;
+        }
+        q_cv.notify_all();
+        require(wait_terminal_job(q_port, first_id)["status"] == "completed",
+                "first 600 KiB job completed");
+        require(q_server.jobs().stats().temp_bytes == 0,
+                "temp_bytes returns to 0 after 600 KiB job completes");
+        require(count_files_with_ext(q_work.dir, ".safetensors") == 1,
+                "only final artifact remains after temp upload cleanup");
+        q_server.stop();
+    }
+
     // max_work_mb = 1 evicts older completed 700 KiB decode artifacts
     serve::RenderBackend big_backend;
     big_backend.decode_latents = [&](const engine::DecodeBuild& b, const serve::RenderContext&) {
         write_bytes_file(b.output, std::string(700u << 10, 'B'));
-        engine::DecodeSummary ds{};
-        ds.family = "h3";
-        ds.segments = 1;
-        ds.latent_only = true;
-        return ds;
+        engine::DecodeSummary summary{};
+        summary.family = "h3";
+        summary.segments = 1;
+        summary.latent_only = true;
+        return summary;
     };
     serve::ServerOptions big_cfg;
     big_cfg.work_dir = work.dir;
@@ -751,6 +1121,8 @@ int main() {
     return check::run("serve_decode", [] {
         test_decode_unset_returns_501();
         test_decode_validation_matrix_and_no_path_leak();
+        test_large_json_cap_honors_max_body_mb();
+        test_summary_fps_and_queued_metadata_and_model_parked();
         test_output_formats_mime_variant_remix_and_phase_preservation();
         test_decode_cancel_serialization_and_work_cap();
     });

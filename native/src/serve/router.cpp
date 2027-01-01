@@ -568,6 +568,7 @@ void RenderRouter::run_claimed_video(ClaimedJob claimed) {
     }
 
     bool succeeded = false;
+    std::atomic<bool> model_parked{false};
     const ScopeGuard release_gpu([&] {
         video_cancel_.end_run(run_epoch);
         {
@@ -575,7 +576,11 @@ void RenderRouter::run_claimed_video(ClaimedJob claimed) {
             active_video_id_.clear();
             active_video_run_epoch_ = 0;
             gpu_busy_ = false;
-            if (!is_decode) {
+            if (is_decode) {
+                if (model_parked.load(std::memory_order_acquire)) {
+                    phase_ = ModelPhase::parked;
+                }
+            } else {
                 if (succeeded) {
                     phase_ = ModelPhase::ready;
                 } else if (phase_ == ModelPhase::loading) {
@@ -618,6 +623,7 @@ void RenderRouter::run_claimed_video(ClaimedJob claimed) {
     RenderContext ctx;
     ctx.cancel = &video_cancel_;
     ctx.run_epoch = run_epoch;
+    ctx.model_parked = &model_parked;
     ctx.on_progress = [this, id = claimed.id, epoch = claimed.claim_epoch, run_epoch](int pct) {
         if (video_cancel_.check_cancelled(run_epoch)) return;
         (void)jobs_.record_progress(id, epoch, pct);
@@ -654,7 +660,7 @@ void RenderRouter::run_claimed_video(ClaimedJob claimed) {
             if (!backend_.decode_latents) {
                 throw std::runtime_error("decode backend not configured");
             }
-            const engine::DecodeSummary ds =
+            const engine::DecodeSummary summary =
                 backend_.decode_latents(*claimed.snapshot.decode_build, ctx);
             if (video_cancel_.is_cancelled()) {
                 metrics_.record_cancellation();
@@ -677,28 +683,31 @@ void RenderRouter::run_claimed_video(ClaimedJob claimed) {
                 parse::utf8_from_path(claimed.snapshot.output_path.extension()));
             if (!fmt.empty() && fmt.front() == '.') fmt.erase(0, 1);
             nlohmann::json meta = {
-                {"family", ds.family},
-                {"segments", ds.segments},
-                {"overlap_frames", ds.overlap_frames},
-                {"has_audio", ds.has_audio},
-                {"latent_only", ds.latent_only},
+                {"family", summary.family},
+                {"segments", summary.segments},
+                {"overlap_frames", summary.overlap_frames},
+                {"has_audio", summary.has_audio},
+                {"latent_only", summary.latent_only},
                 {"output_format", fmt},
-                {"frames", ds.frames},
+                {"frames", summary.frames},
                 {"tela",
                  {
                      {"wall_ms", wall_ms},
-                     {"decode_ms", ds.decode_ms},
-                     {"elapsed_ms", ds.elapsed_ms},
+                     {"decode_ms", summary.decode_ms},
+                     {"elapsed_ms", summary.elapsed_ms},
                  }},
             };
-            if (ds.width > 0) meta["width"] = ds.width;
-            if (ds.height > 0) meta["height"] = ds.height;
-            if (ds.width > 0 && ds.height > 0) {
-                meta["size"] = std::to_string(ds.width) + "x" + std::to_string(ds.height);
+            if (summary.width > 0) meta["width"] = summary.width;
+            if (summary.height > 0) meta["height"] = summary.height;
+            if (summary.width > 0 && summary.height > 0) {
+                meta["size"] =
+                    std::to_string(summary.width) + "x" + std::to_string(summary.height);
             }
-            const double fps = claimed.snapshot.fps > 0.0 ? claimed.snapshot.fps : 24.0;
-            meta["seconds"] = ds.frames > 0 ? format_seconds_str(double(ds.frames) / fps)
-                                            : std::string("0");
+            const double fps = summary.fps > 0.0
+                                   ? summary.fps
+                                   : (claimed.snapshot.fps > 0.0 ? claimed.snapshot.fps : 24.0);
+            meta["seconds"] = summary.frames > 0 ? format_seconds_str(double(summary.frames) / fps)
+                                                 : std::string("0");
             (void)jobs_.complete(claimed.id, claimed.claim_epoch, claimed.snapshot.output_path,
                                  bytes, std::move(meta));
             return;
