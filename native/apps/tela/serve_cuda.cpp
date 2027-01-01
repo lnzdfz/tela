@@ -5,7 +5,6 @@
 #include "core/checked.h"
 #include "core/fetch.h"
 #include "core/os.h"
-#include "core/safetensors.h"
 #include "core/scope_guard.h"
 #include "engine/media.h"
 #include "engine/options.h"

@@ -107,7 +107,11 @@ engine::DecodeSummary decode_latents(const engine::DecodeBuild& req) {
 
   std::vector<av_latent::Data> segments;
   segments.reserve(opened.size());
-  for (const Safetensors& st : opened) segments.push_back(av_latent::read(st, "decode"));
+  for (const Safetensors& st : opened) {
+    if (req.cancel && req.cancel->load(std::memory_order_acquire))
+      throw std::runtime_error("render cancelled");
+    segments.push_back(av_latent::read(st, "decode"));
+  }
   opened.clear();
 
   av_latent::StitchResult stitched = av_latent::stitch(segments, join_overlaps);

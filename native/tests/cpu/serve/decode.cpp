@@ -220,7 +220,7 @@ void test_decode_validation_matrix_and_no_path_leak() {
                 std::string(label) + " must not leak server work_dir path");
         if (!expected_code.empty()) {
             const nlohmann::json err = nlohmann::json::parse(r.body);
-            require(err["error"]["code"] == expected_code,
+            require(err["error"]["code"] == std::string(expected_code),
                     std::string(label) + " expected error.code=" + std::string(expected_code) +
                         ", got " + err.dump());
         }

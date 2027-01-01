@@ -11,7 +11,6 @@
 #include "models/seedvr2/pipeline.h"
 
 #include <format>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
